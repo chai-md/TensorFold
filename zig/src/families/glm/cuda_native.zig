@@ -325,7 +325,11 @@ fn finishRank(a: OpenArgs) !Loaded {
         if (!o.drafts) return error.DrafterNeedsDrafts;
         // The checkpoint's config decides: a DSpark speculator (DSparkDraftModel) or DFlash2's.
         own.e.drafter = if (dspark_load.read(gpa, io, dd)) |_|
-            .{ .dspark = try dspark.Drafter.init(gpa, io, .{ .d = ctx.d, .stream = own.e.stream }, dd, own.e.bp.rows) }
+            blk: {
+                const d = try dspark.Drafter.init(gpa, .{ .d = ctx.d, .stream = own.e.stream }, own.e.bp.rows);
+                try d.load(io, dd);
+                break :blk .{ .dspark = d };
+            }
         else |_|
             .{ .dflash = try dflash_load.load(gpa, io, own.e, dd, p.rank, p.world, o.drafter_bits) };
     }

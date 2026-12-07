@@ -69,6 +69,7 @@ const glm_synth = @import("glm_synth.zig");
 const tree_round_tests = @import("tree_round_tests.zig");
 const tree_tests = @import("tree_tests.zig");
 const block_tests = @import("block_tests.zig");
+const dspark_tests = @import("dspark_tests.zig");
 const act_rows_tests = @import("act_rows_tests.zig");
 const gdn_prep_tests = @import("gdn_prep_tests.zig");
 const qk_rows_tests = @import("qk_rows_tests.zig");
@@ -424,6 +425,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "idol-contract")) return @import("contract_idol.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "tree")) return tree_tests.run(gpu);
     if (std.mem.eql(u8, cmd, "block")) return block_tests.run(gpu);
+    if (std.mem.eql(u8, cmd, "dspark")) return dspark_tests.run(gpu);
     if (std.mem.eql(u8, cmd, "window")) return window_tests.run(gpu);
     if (std.mem.eql(u8, cmd, "window-rows")) return window_rows_tests.run(gpu);
     if (std.mem.eql(u8, cmd, "window-pages-512")) return window_pages512_tests.run(gpu);

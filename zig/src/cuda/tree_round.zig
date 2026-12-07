@@ -32,6 +32,8 @@ pub const Tree = extern struct { first: u32, rows: u32, budget: u32, eos_first: 
 /// tree_round.cu's kernels, resolved from the loaded `tree_round` module (kernels.tree_round).
 pub const Kernels = struct {
     argmax_fn: Function,
+    /// The same pick over fp32 logits (DSpark's Markov head writes fp32 rows).
+    argmax_f32_fn: Function,
     match_fn: Function,
     keep_fn: Function,
     gather_fn: Function,
@@ -39,7 +41,7 @@ pub const Kernels = struct {
     ids_fn: Function,
 
     pub fn resolve(mod: Module) !Kernels {
-        return .{ .argmax_fn = try mod.function("tf_round_bf16_argmax"), .match_fn = try mod.function("tf_tree_round_match"), .keep_fn = try mod.function("tf_round_keep_rows"), .gather_fn = try mod.function("tf_round_gather_rows"), .head_fn = try mod.function("tf_round_keep_head"), .ids_fn = try mod.function("tf_round_pick_ids") };
+        return .{ .argmax_fn = try mod.function("tf_round_bf16_argmax"), .argmax_f32_fn = try mod.function("tf_round_f32_argmax"), .match_fn = try mod.function("tf_tree_round_match"), .keep_fn = try mod.function("tf_round_keep_rows"), .gather_fn = try mod.function("tf_round_gather_rows"), .head_fn = try mod.function("tf_round_keep_head"), .ids_fn = try mod.function("tf_round_pick_ids") };
     }
 
     /// ids i32 [rows]: each pick's token, or `fallback` for one with none (its flag stays in the picks).
@@ -56,6 +58,15 @@ pub const Kernels = struct {
 
     /// picks[r] for every row of a round's trees: the first largest finite bf16 logit, or none.
     pub fn argmax(g: *const Kernels, s: Stream, logits: u64, picks: u64, rows: usize, vocab: usize, stride: usize) !void {
+        return g.argmaxOf(false, s, logits, picks, rows, vocab, stride);
+    }
+
+    /// The same over fp32 logits: DSpark's Markov-corrected head sums its rows in fp32.
+    pub fn argmaxF32(g: *const Kernels, s: Stream, logits: u64, picks: u64, rows: usize, vocab: usize, stride: usize) !void {
+        return g.argmaxOf(true, s, logits, picks, rows, vocab, stride);
+    }
+
+    fn argmaxOf(g: *const Kernels, comptime wide: bool, s: Stream, logits: u64, picks: u64, rows: usize, vocab: usize, stride: usize) !void {
         if (rows == 0) return;
         if (vocab == 0 or stride < vocab) return error.BadRoundShape;
         var a: launch_.Args = .{};
@@ -63,7 +74,8 @@ pub const Kernels = struct {
         a.add(picks);
         a.add(@as(u32, @intCast(vocab)));
         a.add(@as(u32, @intCast(stride)));
-        try launch_.launch(g.argmax_fn, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+        const f = if (wide) g.argmax_f32_fn else g.argmax_fn;
+        try launch_.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = 1, .z = 1 }, .block = .{ .x = 256 } }, s, &a);
     }
 
     /// results[t] for `count` trees (Tree [count] at `trees`): each tree's verified path and emitted tokens.

@@ -54,7 +54,7 @@ extern "C" __global__ void __launch_bounds__(MOST) tf_qk_rows(const QkSrc in, co
         dst.q[r * dst.q_ld + hd * dst.q_hs + d] = out;
     } else {
         const int k = hd - h;
-        dst.k[r * dst.k_ld + k * dst.k_hs + d] = out;
+        if (dst.k != nullptr) dst.k[r * dst.k_ld + k * dst.k_hs + d] = out;
         if (kc != nullptr) kc[(at * hk + k) * dim + d] = out;
     }
 }

@@ -68,7 +68,7 @@ __device__ __forceinline__ void rows(const QkSrc& in, const float* qs, const flo
     } else {
         const int k = hd - h;
         const __nv_bfloat16 out = __float2bfloat16_rn(n);
-        dst.k[r * dst.k_ld + k * dst.k_hs + d] = out;
+        if (dst.k != nullptr) dst.k[r * dst.k_ld + k * dst.k_hs + d] = out;
         if (kc != nullptr) kc[(at * hk + k) * dim + d] = out;
     }
 }

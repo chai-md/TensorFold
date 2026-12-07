@@ -75,6 +75,43 @@ extern "C" __global__ void __launch_bounds__(256) tf_round_bf16_argmax(const uin
     if (lane == 0) picks[row] = {masks[0] != 0 ? INVALID : ids[0], masks[0]};
 }
 
+// The same over fp32 logits: DSpark's Markov-corrected head sums its rows in fp32, so the pick reads
+// float rows rather than bf16 bits. Same tie rule, same nonfinite accounting, same INVALID.
+extern "C" __global__ void __launch_bounds__(256) tf_round_f32_argmax(const float* __restrict__ logits,
+                                                                      Pick* __restrict__ picks, uint32_t vocab,
+                                                                      uint32_t stride) {
+    __shared__ float values[256];
+    __shared__ uint32_t ids[256], masks[256];
+    const uint32_t row = blockIdx.x, lane = threadIdx.x;
+    float best = -INFINITY;
+    uint32_t id = INVALID, mask = 0;
+    for (uint64_t token = lane; token < vocab; token += 256) {
+        const float value = logits[static_cast<uint64_t>(row) * stride + token];
+        if (!isfinite(value)) mask |= isnan(value) ? 1u : value > 0 ? 2u : 4u;
+        else if (id == INVALID || value > best || (value == best && token < id)) {
+            best = value;
+            id = static_cast<uint32_t>(token);
+        }
+    }
+    values[lane] = best;
+    ids[lane] = id;
+    masks[lane] = mask;
+    __syncthreads();
+    for (uint32_t step = 128; step > 0; step >>= 1) {
+        if (lane < step) {
+            const float other = values[lane + step];
+            const uint32_t other_id = ids[lane + step];
+            if (other > values[lane] || (other == values[lane] && other_id < ids[lane])) {
+                values[lane] = other;
+                ids[lane] = other_id;
+            }
+            masks[lane] |= masks[lane + step];
+        }
+        __syncthreads();
+    }
+    if (lane == 0) picks[row] = {masks[0] != 0 ? INVALID : ids[0], masks[0]};
+}
+
 // out[t]: tree t's verified round (core/tree_round.oracle), one thread a tree.
 extern "C" __global__ void tf_tree_round_match(const uint32_t* __restrict__ tokens, const int32_t* __restrict__ parents,
                                                const Pick* __restrict__ picks, const uint32_t* __restrict__ eos,
