@@ -161,6 +161,7 @@ pub const kernels = [_]Kernel{
     // ours: every family's indexer over its streams' caches (cuda/sparse_rows.zig)
     .{ .name = "sparse_rows", .flags = &.{ "-O3", "--ftz=false" } },
     .{ .name = "block_attention", .flags = &.{"-O3"} }, // ours: a drafter's block over its context (cuda/block_attention.zig)
+    .{ .name = "block_attention64", .src = "block_attention", .flags = &.{ "-O3", "-DATTN_FOLD_D=64", "-DTF_BLOCK_ATTN_NAME=tf_block_attention64" } }, // the same at head dim 64
     .{ .name = "sparse_attention", .flags = &.{"-O3"} }, // ours: rows over listed keys, top-k sparse (cuda/sparse_attention.zig)
     .{ .name = "window_attention", .flags = &.{"-O3"} }, // ours: sliding-window attention (cuda/window_attention.zig)
     .{ .name = "window_rows", .flags = &.{"-O3"} }, // ours: window attention at head dims 256 and 512 (cuda/window_attention.zig)

@@ -62,6 +62,22 @@ extern "C" __global__ void df_tap(const __nv_bfloat16* __restrict__ x, __nv_bflo
     }
 }
 
+// The same for a six-slot drafter (DSpark's six target layers): DFlash2's df_tap keeps five.
+extern "C" __global__ void df_tap6(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ out, int slot, int mode) {
+    glm_pdl::enter();
+    const int r = blockIdx.x;
+    const __nv_bfloat16* xr = x + (long long)r * 4 * D;
+    __nv_bfloat16* o = out + (long long)r * 6 * D + (long long)slot * D;
+    for (int d = blockIdx.y * 1024 + threadIdx.x; d < (blockIdx.y + 1) * 1024; d += blockDim.x) {
+        if (mode == 1) {
+            o[d] = xr[d];
+            continue;
+        }
+        const float a = ((bf(xr[d]) + bf(xr[D + d])) + bf(xr[2 * D + d])) + bf(xr[3 * D + d]);
+        o[d] = tobf(a / 4.0f);
+    }
+}
+
 // The block's queries (fused qkv, stride ldq) normed and rotated at pos[r] into q, keys into kb, values into vb.
 extern "C" __global__ void df_block_qkv(const __nv_bfloat16* __restrict__ qkv, int ldq, const __nv_bfloat16* __restrict__ qn,
                                         const __nv_bfloat16* __restrict__ kn, const int* __restrict__ pos, float eps, float theta,

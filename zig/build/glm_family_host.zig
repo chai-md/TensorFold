@@ -23,6 +23,8 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     b.step("test-glm-decode-contract-host", "GLM gather/shared CUDA contract shapes, controls and FP64 accumulator stress").dependOn(&decode_contract.step);
     const shared_host = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM shared expert:"} }));
     b.step("test-glm-shared-expert-host", "GLM production fork/join, private scratch and strict opt-out").dependOn(&shared_host.step);
+    const dspark_host = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM DSpark:"} }));
+    b.step("test-glm-dspark-host", "GLM's DSpark drafter config: the release's shape and every drift it refuses").dependOn(&dspark_host.step);
     const page_disk = b.createModule(.{ .root_source_file = b.path("zig/src/core/prompt_page_disk_test.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = mods.lanes }} });
     const page_disk_run = b.addRunArtifact(b.addTest(.{ .root_module = page_disk, .filters = &.{"page disk:"} }));
     b.step("test-page-disk-host", "Paged disk eviction/restore, identity isolation, corruption and multi-turn exact replay without GPU").dependOn(&page_disk_run.step);

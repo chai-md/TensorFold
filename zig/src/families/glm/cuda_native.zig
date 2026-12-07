@@ -13,6 +13,9 @@ const config = @import("config.zig");
 const shard = @import("cuda_shard.zig");
 const dflash = @import("dflash.zig");
 const dflash_load = @import("dflash_load.zig");
+const dspark = @import("dspark.zig");
+const dspark_load = @import("dspark_load.zig");
+const drafter_any = @import("cuda_drafter_any.zig");
 const pages_mod = @import("cuda_pages.zig");
 const share_mod = @import("cuda_share.zig");
 const kp = @import("core").kv_prompts;
@@ -320,7 +323,11 @@ fn finishRank(a: OpenArgs) !Loaded {
     const roce_bytes = a.roce_bytes;
     if (o.drafter) |dd| { // before the rooms: its weights and scratch count against every rank's
         if (!o.drafts) return error.DrafterNeedsDrafts;
-        own.e.drafter = try dflash_load.load(gpa, io, own.e, dd, p.rank, p.world, o.drafter_bits);
+        // The checkpoint's config decides: a DSpark speculator (DSparkDraftModel) or DFlash2's.
+        own.e.drafter = if (dspark_load.read(gpa, io, dd)) |_|
+            .{ .dspark = try dspark.Drafter.init(gpa, io, .{ .d = ctx.d, .stream = own.e.stream }, dd, own.e.bp.rows) }
+        else |_|
+            .{ .dflash = try dflash_load.load(gpa, io, own.e, dd, p.rank, p.world, o.drafter_bits) };
     }
     // the group's own RoCE path (every rank or none), unless TF_GLM_ROCE_MULTI=1 lends fabric/tp's wire
     if (ranks.ownRoce(set, p.world)) try own.group.openRoce(gpa, io, ctx.d, own.e.stream, roce_bytes);

@@ -68,6 +68,14 @@ extern "C" __global__ void tf_glm_residual_add_own(const __nv_bfloat16* x, __nv_
 }
 
 // glue._stream_mean: bf16 of the s streams' sum over s (div.full, as Triton divides), 8 columns a thread.
+// DSpark's draft logits: the backbone head's and the Markov bias, summed before the pick.
+extern "C" __global__ void tf_glm_rows_add2_f32(const float* __restrict__ a, const float* __restrict__ b,
+                                               float* __restrict__ out, long long n) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long stride = (long long)gridDim.x * blockDim.x;
+    for (; i < n; i += stride) out[i] = a[i] + b[i];
+}
+
 extern "C" __global__ void tf_glm_stream_mean(const __nv_bfloat16* x, __nv_bfloat16* out, int64_t d, int s) {
   glm_pdl::enter();
   const int64_t c = glm_glue::col8();

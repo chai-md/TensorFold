@@ -12,7 +12,12 @@
 using namespace attn_fold;
 
 // Block rows r see context key k when lens[j] + r - k <= window, then block keys c < L (c <= r if causal).
-extern "C" __global__ void __launch_bounds__(256) tf_block_attention(
+// The kernel's name: tf_block_attention at head dim 128, tf_block_attention64 in the 64-wide build.
+#ifndef TF_BLOCK_ATTN_NAME
+#define TF_BLOCK_ATTN_NAME tf_block_attention
+#endif
+
+extern "C" __global__ void __launch_bounds__(256) TF_BLOCK_ATTN_NAME(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kb, const __nv_bfloat16* __restrict__ vb,
     const long long* __restrict__ table, const int* __restrict__ lens, __nv_bfloat16* __restrict__ out, float scale,
     int window, int rows, int h, int hk, int L, int causal) {

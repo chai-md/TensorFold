@@ -559,7 +559,7 @@ pub const Lanes = struct {
         try self.x.block(reqs[0..requests.len]);
         var drafting: usize = 0; // the streams this pass drafts for (the block's S): the chain cut is chosen by their count
         for (requests) |r| drafting += @intFromBool(r.depth > 0);
-        const cut = self.x.e.drafter.?.knobs.cutFor(drafting, try dflash.confidence());
+        const cut = self.x.e.drafter.?.knobsOf().cutFor(drafting, try dflash.confidence());
         for (requests, held[0..requests.len]) |r, l| {
             l.held_n = @min(r.depth, max_held);
             draw.holdChain(l.chances[0..l.held_n], cut); // past the first, a chain stops where its chance product falls under the cut

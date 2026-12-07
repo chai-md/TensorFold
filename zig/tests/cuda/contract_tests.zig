@@ -420,7 +420,7 @@ fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i
         ntrees += 1;
     }
     for (&trees) |*x| try kernels.append(a, x.kernel());
-    var block_attn = try cuda.block_attention.BlockAttention.load(gpu.d);
+    var block_attn = try cuda.block_attention.BlockAttention.load(gpu.d, 128);
     defer block_attn.unload();
     var blocks: [2]block_k.Block = .{ .{ .rig = .{ .gpu = gpu, .s = s }, .ba = &block_attn, .causal = false }, .{ .rig = .{ .gpu = gpu, .s = s }, .ba = &block_attn, .causal = true } };
     defer for (&blocks) |*x| x.deinit();

@@ -36,7 +36,7 @@ pub fn tapSplitCheck(gpu: Gpu, checkpoint: []const u8, drafter: []const u8, rank
     const capacity = lens[lens.len - 1] + 4 * WIN;
     const e = try glm.engine.Engine.init(gpu.gpa, gpu.io, gpu.d, gpu.ctx, checkpoint, &lib, comm, @intCast(rank), @intCast(world), .{ .capacity = capacity, .mtp = true, .settings = set, .drafter = true });
     defer e.deinit();
-    e.drafter = try glm.dflash_load.load(gpu.gpa, gpu.io, e, drafter, @intCast(rank), @intCast(world), 4);
+    e.drafter = .{ .dflash = try glm.dflash_load.load(gpu.gpa, gpu.io, e, drafter, @intCast(rank), @intCast(world), 4) };
     const dr = e.drafter.?;
     const TAP_ROW = glm.dflash.TAP_ROW;
     const hidden2 = glm.taps.hidden * 2;
@@ -78,7 +78,7 @@ pub fn tapSplitCheck(gpu: Gpu, checkpoint: []const u8, drafter: []const u8, rank
                     const n = rows - lo;
                     const host = try gpu.gpa.alloc(u8, n * TAP_ROW);
                     defer gpu.gpa.free(host);
-                    try cuda.memory.download(gpu.d, dr.taps_prefill + lo * TAP_ROW, std.mem.sliceAsBytes(host)[0 .. n * TAP_ROW]);
+                    try cuda.memory.download(gpu.d, dr.tapBuf(true) + lo * TAP_ROW, std.mem.sliceAsBytes(host)[0 .. n * TAP_ROW]);
                     if (v.split or v.ring) {
                         if (firstDiffRow(host, gather.items[chunk], n, TAP_ROW, hidden2, slots[0..ns])) |bad| {
                             std.debug.print("FAIL tap: {s} prompt {d} rank {d}: retained row {d} differs from gather (chunk at {d})\n", .{ v.name, len, rank, at + lo + bad, at });

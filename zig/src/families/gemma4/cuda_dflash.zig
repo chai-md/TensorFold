@@ -198,7 +198,7 @@ pub const Drafter = struct {
         errdefer x.w.buffers.deinit(gpa);
         errdefer for (x.w.buffers.items) |*b| b.free();
         try load(gpa, io, x.d, x.s, x.k, dir, &x.c, &x.w);
-        x.ba = try cuda.block_attention.BlockAttention.load(x.d);
+        x.ba = try cuda.block_attention.BlockAttention.load(x.d, 128);
         errdefer x.ba.unload();
         errdefer x.buffers.deinit(gpa);
         errdefer for (x.buffers.items) |*b| b.free();
