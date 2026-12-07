@@ -36,12 +36,12 @@ pub fn tapSplitCheck(gpu: Gpu, checkpoint: []const u8, drafter: []const u8, rank
     const capacity = lens[lens.len - 1] + 4 * WIN;
     const e = try glm.engine.Engine.init(gpu.gpa, gpu.io, gpu.d, gpu.ctx, checkpoint, &lib, comm, @intCast(rank), @intCast(world), .{ .capacity = capacity, .mtp = true, .settings = set, .drafter = true });
     defer e.deinit();
-    e.drafter = try glm.dflash_load.load(gpu.gpa, gpu.io, e, drafter, @intCast(rank), @intCast(world), 4);
+    e.drafter = .{ .dflash = try glm.dflash_load.load(gpu.gpa, gpu.io, e, drafter, @intCast(rank), @intCast(world), 4) };
     const dr = e.drafter.?;
     const TAP_ROW = glm.dflash.TAP_ROW;
     const hidden2 = glm.taps.hidden * 2;
     // the tap slots whose target layer is loaded: slots 0..4 read layers 5, 14, 24, 33, 42 (DFlash2's target_layer_ids)
-    var slots: [glm.taps.layers.len]usize = undefined;
+    var slots: [glm.taps.slots]usize = undefined;
     var ns: usize = 0;
     for (glm.taps.layers, 0..) |layer, k| if (layer < @as(usize, e.c.run)) {
         slots[ns] = k;

@@ -60,10 +60,10 @@ const Loader = struct {
     }
 
     /// `names` stacked as linear(), at the drafter's bits: quantize4 then q4's tiling, or glm_mm's.
-    fn linear(l: *Loader, names: []const []const u8, rows: []const usize, kk: usize, part: ?[4]usize) !df.Lin {
-        if (l.bits == 0) return .{ .bf16 = try l.linearB(names, rows, kk, part) };
-        const n = try l.stack(names, rows, kk, part);
-        const k = if (part) |p| p[3] else kk;
+    fn linear(l: *Loader, names: []const []const u8, rows: []const usize, kk: usize, part: ?[4]usize, pad_to: ?usize) !df.Lin {
+        if (l.bits == 0) return .{ .bf16 = try l.linearB(names, rows, kk, part, pad_to) };
+        const n = try l.stack(names, rows, kk, part, pad_to);
+        const k = pad_to orelse (if (part) |p| p[3] else kk);
         const sz = q4.bytes(n, k);
         const words = l.qraw.ptr;
         const scales = words + std.mem.alignForward(u64, n * k / 2, 256);
@@ -76,9 +76,9 @@ const Loader = struct {
     }
 
     /// Rows row0.. (rn of each tensor's `rows`) and columns col0.. (cn of `kk`) of `names`, stacked and tiled bf16.
-    fn linearB(l: *Loader, names: []const []const u8, rows: []const usize, kk: usize, part: ?[4]usize) !mm.Tiled {
-        const n = try l.stack(names, rows, kk, part);
-        const cn = if (part) |p| p[3] else kk;
+    fn linearB(l: *Loader, names: []const []const u8, rows: []const usize, kk: usize, part: ?[4]usize, pad_to: ?usize) !mm.Tiled {
+        const n = try l.stack(names, rows, kk, part, pad_to);
+        const cn = pad_to orelse (if (part) |p| p[3] else kk);
         const dst = try l.take(n * cn * 2);
         try mm.tile(l.mk, l.stream, l.tmp.ptr, dst, n, cn);
         try l.stream.synchronize(); // tmp is reused by the next linear
@@ -86,7 +86,22 @@ const Loader = struct {
     }
 
     /// `names` (their `rows` rows of `kk`, or `part`'s rows and columns) stacked bf16 into tmp; the rows.
-    fn stack(l: *Loader, names: []const []const u8, rows: []const usize, kk: usize, part: ?[4]usize) !usize {
+    fn stack(l: *Loader, names: []const []const u8, rows: []const usize, kk: usize, part: ?[4]usize, pad_to: ?usize) !usize {
+        if (pad_to) |kp| { // one tensor's rows, each padded to kp with zeros: the tap row's full width
+            var n: usize = 0;
+            var r0: usize = 0;
+            for (names, rows) |name, r| {
+                const src: []const u16 = @alignCast(std.mem.bytesAsSlice(u16, try l.read(name, r * kk * 2)));
+                const host = try l.gpa.alloc(u16, r * kp);
+                defer l.gpa.free(host);
+                @memset(host, 0);
+                for (0..r) |i| @memcpy(host[i * kp ..][0..kk], src[i * kk ..][0..kk]);
+                try l.tmp.upload(r0 * kp * 2, std.mem.sliceAsBytes(host));
+                r0 += r;
+                n += r;
+            }
+            return n;
+        }
         const p: [4]usize = part orelse .{ 0, 0, 0, kk };
         const cn = p[3];
         var n: usize = 0;
@@ -181,24 +196,24 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, e: anytype, dir: []const u8, ran
         const q = try layerName(&nb[1], i, "self_attn.q_proj.weight");
         const kq = try layerName(&nb[2], i, "self_attn.k_proj.weight");
         const v = try layerName(&nb[3], i, "self_attn.v_proj.weight");
-        lw.qkv = try l.linear(&.{ q, kq, v }, &.{ D, KVW, KVW }, D, null);
-        lw.kv = try l.linear(&.{ kq, v }, &.{ KVW, KVW }, D, null);
-        lw.o = try l.linear(&.{try layerName(&nb[1], i, "self_attn.o_proj.weight")}, &.{D}, D, null);
+        lw.qkv = try l.linear(&.{ q, kq, v }, &.{ D, KVW, KVW }, D, null, null);
+        lw.kv = try l.linear(&.{ kq, v }, &.{ KVW, KVW }, D, null, null);
+        lw.o = try l.linear(&.{try layerName(&nb[1], i, "self_attn.o_proj.weight")}, &.{D}, D, null, null);
         const gate = try layerName(&nb[1], i, "mlp.gate_proj.weight");
         const up = try layerName(&nb[2], i, "mlp.up_proj.weight");
         const down = try layerName(&nb[3], i, "mlp.down_proj.weight");
         if (split) { // this rank's share of the MLP width: gate and up rows, down columns, at rank * ff
-            lw.gu = try l.linear(&.{ gate, up }, &.{ FF, FF }, D, .{ rank * ff, ff, 0, D });
-            lw.down = try l.linearB(&.{down}, &.{D}, FF, .{ 0, 0, rank * ff, ff });
+            lw.gu = try l.linear(&.{ gate, up }, &.{ FF, FF }, D, .{ rank * ff, ff, 0, D }, null);
+            lw.down = try l.linearB(&.{down}, &.{D}, FF, .{ 0, 0, rank * ff, ff }, null);
         } else {
-            lw.gu = try l.linear(&.{ gate, up }, &.{ FF, FF }, D, null);
-            lw.down = try l.linearB(&.{down}, &.{D}, FF, null);
+            lw.gu = try l.linear(&.{ gate, up }, &.{ FF, FF }, D, null, null);
+            lw.down = try l.linearB(&.{down}, &.{D}, FF, null, null);
         }
-        lw.a_proj = try l.linear(&.{try layerName(&nb[1], i, "attention_conv.kernel_projection.weight")}, &.{KVW}, D, null);
-        lw.m_proj = try l.linear(&.{try layerName(&nb[1], i, "mlp_conv.kernel_projection.weight")}, &.{KVW}, D, null);
+        lw.a_proj = try l.linear(&.{try layerName(&nb[1], i, "attention_conv.kernel_projection.weight")}, &.{KVW}, D, null, null);
+        lw.m_proj = try l.linear(&.{try layerName(&nb[1], i, "mlp_conv.kernel_projection.weight")}, &.{KVW}, D, null, null);
     }
-    dr.fc = try l.linear(&.{"fc.weight"}, &.{D}, 5 * D, null);
-    dr.hproj = try l.linearB(&.{"candidate_selector.hidden_projection.weight"}, &.{df.RANK}, D, null);
+    dr.fc = try l.linear(&.{"fc.weight"}, &.{D}, 5 * D, null, df.TAP_ROW / 2);
+    dr.hproj = try l.linearB(&.{"candidate_selector.hidden_projection.weight"}, &.{df.RANK}, D, null, null);
     dr.hnorm = try l.raw("hidden_norm.weight", D * 2);
     dr.norm = try l.raw("norm.weight", D * 2);
     if (l.at > total) return error.DrafterLayout;

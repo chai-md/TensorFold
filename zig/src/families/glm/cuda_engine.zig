@@ -16,6 +16,7 @@ const images_mod = @import("cuda_images.zig");
 const tile = @import("cuda_tile.zig");
 const mm_mod = @import("cuda_mm.zig");
 const dflash = @import("dflash.zig");
+const drafter_any = @import("cuda_drafter_any.zig");
 const prof_mod = @import("cuda_prof.zig");
 const pages_mod = @import("cuda_pages.zig");
 const l2pf_mod = @import("cuda_l2pf.zig");
@@ -69,7 +70,7 @@ pub const Engine = struct {
     collective: tp.Collective, // backend's, made once so a const engine hands it out
     images: ?*images_mod.Images = null, // --vision: a prompt pass's image rows (rank 0 encodes, the others receive)
     packs: mm_mod.Packed = .{}, // the linears packed at load and their bits (TF_GLM_DENSE_BITS, _HEAD_BITS)
-    drafter: ?*dflash.Drafter = null, // --drafter: DFlash2 (every rank runs its passes; rank 0 selects the drafts)
+    drafter: ?drafter_any.Any = null, // --drafter: DFlash2 or DSpark (every rank runs its passes; rank 0 selects the drafts)
     profs: [fw.window_rows]?*prof_mod.Prof = @splat(null), // TF_GLM_PROF=1: verify sections' GPU time, by rows
     profiling_prompt: ?*prof_mod.Prof = null,
     prompt_profs: [4]?*prof_mod.Prof = @splat(null), // and prompt chunks': to 64, 256, 1024, 2048 rows
@@ -256,7 +257,7 @@ pub const Engine = struct {
         held_shares.deinit(e);
         e.gpa.free(e.packs.ptrs);
         e.gpa.free(e.packs.bits);
-        if (e.drafter) |dr| dr.deinit();
+        if (e.drafter) |dr| dr.deinit(e.gpa);
         var it = e.snaps.valueIterator();
         while (it.next()) |s| e.freeSnap(s);
         e.snaps.deinit(e.gpa);

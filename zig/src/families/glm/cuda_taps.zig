@@ -2,8 +2,13 @@
 const cuda = @import("cuda");
 const cuda_pdl = @import("cuda_pdl.zig");
 
-/// The target layers DFlash2 reads (incoai/GLM-5.3-Flash-DFlash2's target_layer_ids), in tap-slot order.
-pub const layers = [_]usize{ 5, 14, 24, 33, 42 };
+/// Tap slots a drafter may read: six, the most any released checkpoint carries (DSpark reads six
+/// target layers, DFlash2 five). The row stride is fixed at this count so one layout serves both.
+pub const slots: usize = 6;
+
+/// The target layers the loaded drafter reads, in tap-slot order: DFlash2's five
+/// (incoai/GLM-5.3-Flash-DFlash2's target_layer_ids) or DSpark's six, set when a drafter loads.
+pub var layers: []const usize = &.{ 5, 14, 24, 33, 42 };
 
 /// df_tap's D: the hidden size of a residual stream and of a tap slot.
 pub const hidden = 4096;
@@ -14,7 +19,7 @@ pub fn slot(j: usize) ?i32 {
     return null;
 }
 
-/// Where a forward's taps go: rows [R][5 * hidden] bf16 at `out`, through glm_dflash's df_tap.
+/// Where a forward's taps go: rows [R][slots * hidden] bf16 at `out`, through glm_dflash's df_tap.
 pub const Taps = struct {
     f: cuda.Function,
     out: u64,
@@ -25,7 +30,7 @@ pub const Taps = struct {
         if (n == 0) return;
         var a: cuda.Args = .{};
         a.add(x + lo * 4 * hidden * 2);
-        a.add(t.out + lo * layers.len * hidden * 2);
+        a.add(t.out + lo * slots * hidden * 2);
         a.add(k);
         a.add(@as(i32, 0)); // the mean of the 4 streams (df_tap's mode 0)
         try cuda_pdl.launch(t.f, .{ .grid = .{ .x = @intCast(n), .y = hidden / 1024 }, .block = .{ .x = 256 } }, s, &a);

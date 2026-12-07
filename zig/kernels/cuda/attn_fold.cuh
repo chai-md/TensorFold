@@ -19,7 +19,12 @@ using qmm_frag::ldmatrix4t;
 using qmm_frag::mma;
 using qmm_frag::mma0;
 
-constexpr int D = 128, C = D / 8, K16 = D / 16, NB = D / 8, KT = 32;
+// The fold's head width: 128 as built for the first drafters, 64 for the DSpark draft
+// (the same source compiled twice, -DATTN_FOLD_D=64 naming tf_block_attention64).
+#ifndef ATTN_FOLD_D
+#define ATTN_FOLD_D 128
+#endif
+constexpr int D = ATTN_FOLD_D, C = D / 8, K16 = D / 16, NB = D / 8, KT = 32;
 constexpr float LOG2E = 1.4426950408889634f;
 
 using tf_common::cp_wait;

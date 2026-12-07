@@ -58,6 +58,7 @@ pub const Kernels = struct {
     swiglu_64: cuda.Function,
     group_sums: cuda.Function,
     topk: cuda.Function,
+    rows_add2_f32: cuda.Function, // DSpark's draft logits: the head's and the Markov bias summed
     router_tile: cuda.Function,
     hc_partial: cuda.Function,
     hc_partial8: cuda.Function,
@@ -286,6 +287,18 @@ pub fn rankSum(set: Set, stream: cuda.Stream, own: u64, peers: u64, peer_stride:
 }
 
 /// glue.residual_add (the MTP block's plain residual): xout = bf16(x + bf16(the partials `g` summed rank 0 first)).
+/// out = a + b over `n` fp32 words (DSpark's draft logits: the head's and the Markov bias).
+pub fn rowsAdd2(set: Set, stream: cuda.Stream, a: u64, b: u64, out: u64, n: usize) !void {
+    if (n == 0) return;
+    var args: cuda.Args = .{};
+    args.add(a);
+    args.add(b);
+    args.add(out);
+    args.add(@as(i64, @intCast(n)));
+    const blocks: u32 = @intCast(@min(@as(usize, 4096), (n + 255) / 256));
+    try cuda_pdl.launch(set.glue.rows_add2_f32, .{ .grid = .{ .x = blocks }, .block = .{ .x = 256 } }, stream, &args);
+}
+
 pub fn residualAdd(set: Set, stream: cuda.Stream, x: u64, xout: u64, g: u64, rows: usize, d: usize, world: usize) !void {
     var a: cuda.Args = .{};
     inline for (.{ x, xout, g, i64of(rows * d), i64of(d), cint(world) }) |v| a.add(v);

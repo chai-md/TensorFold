@@ -29,7 +29,7 @@ pub const MAX_S: usize = 16; // streams one block pass drafts for
 pub const MAX_M: usize = MAX_S * BLOCK; // block rows at most
 pub const MAX_CTX: usize = 2048; // context rows one ingest takes (a prompt chunk's)
 pub const STEP_ROWS: usize = 32; // a verify's tap rows (the shared windows' rows at most)
-pub const TAP_ROW: usize = taps_mod.layers.len * D * 2; // bytes of one row's taps
+pub const TAP_ROW: usize = taps_mod.slots * D * 2; // bytes of one row's taps: every drafter's slots
 
 /// Device bytes a stream's context ring takes (K and V of every layer).
 pub const ring_bytes: u64 = LAYERS * 2 * @as(u64, @intCast(WIN)) * KVW * 2;

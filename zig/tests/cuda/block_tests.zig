@@ -145,7 +145,7 @@ pub fn run(gpu: check.Gpu) !void {
     defer arena.deinit();
     var s = try cuda.Stream.init(gpu.d, false);
     defer s.deinit();
-    var g = try cuda.block_attention.BlockAttention.load(gpu.d);
+    var g = try cuda.block_attention.BlockAttention.load(gpu.d, 128);
     defer g.unload();
     var prng = std.Random.DefaultPrng.init(16);
     var worst: f64 = 0;

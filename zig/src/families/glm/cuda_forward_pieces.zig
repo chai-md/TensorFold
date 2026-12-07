@@ -160,7 +160,7 @@ pub fn shareTaps(f: *const Forward, t: taps.Taps, cut: []const [2]usize) !void {
         .nccl => |x| x,
     };
     const r = f.ranks[0];
-    const dims = taps.layers.len * taps.hidden;
+    const dims = taps.slots * taps.hidden;
     for (cut) |piece| {
         const n = piece[1] - piece[0];
         if (!f.splits(n)) continue;

@@ -100,6 +100,8 @@ pub const sparse_index: []const u8 = if (available) &Blob("fatbin_sparse_index")
 pub const sparse_rows: []const u8 = if (available) &Blob("fatbin_sparse_rows").bytes else &.{};
 pub const topk_rows: []const u8 = if (available) &Blob("fatbin_topk_rows").bytes else &.{};
 pub const block_attention: []const u8 = if (available) &Blob("fatbin_block_attention").bytes else &.{};
+/// The same kernel at head dim 64 (DSpark's draft backbone).
+pub const block_attention64: []const u8 = if (available) &Blob("fatbin_block_attention64").bytes else &.{};
 pub const sparse_attention: []const u8 = if (available) &Blob("fatbin_sparse_attention").bytes else &.{};
 pub const window_attention: []const u8 = if (available) &Blob("fatbin_window_attention").bytes else &.{};
 pub const window_rows: []const u8 = if (available) &Blob("fatbin_window_rows").bytes else &.{};

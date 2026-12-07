@@ -88,7 +88,7 @@ fn driver() cuda.Driver {
 
 const Kind = enum { send, recv };
 const Post = struct { kind: Kind, rank: usize, group: usize, peer: usize, row: usize, rows: usize };
-const Msg = struct { vals: [MAXR * taps.layers.len]u64 = undefined, len: usize = 0, used: bool = false };
+const Msg = struct { vals: [MAXR * taps.slots]u64 = undefined, len: usize = 0, used: bool = false };
 
 /// NCCL for the split taps exchange, recorded then replayed a group at a time so sends land before receives.
 const Wire = struct {
@@ -100,12 +100,12 @@ const Wire = struct {
 
     fn record(w: *Wire, kind: Kind, peer: usize, ptr: u64, count: usize) void {
         const loc = dev.find(ptr);
-        w.posts[w.n] = .{ .kind = kind, .rank = w.cur, .group = w.gidx, .peer = peer, .row = loc.row, .rows = count / (taps.layers.len * taps.hidden) };
+        w.posts[w.n] = .{ .kind = kind, .rank = w.cur, .group = w.gidx, .peer = peer, .row = loc.row, .rows = count / (taps.slots * taps.hidden) };
         w.n += 1;
     }
 
     fn replay(w: *Wire, outs: [][]u64) void {
-        const S = taps.layers.len;
+        const S = taps.slots;
         var maxg: usize = 0;
         for (w.posts[0..w.n]) |p| maxg = @max(maxg, p.group + 1);
         var g: usize = 0;
@@ -179,8 +179,8 @@ fn makeBuffers(xb: u64) Buffers {
     return b;
 }
 fn expectComplete(ot: []const u64, R: usize) !void {
-    for (0..R) |i| for (0..taps.layers.len) |k|
-        try std.testing.expectEqual(trueX(i), ot[i * taps.layers.len + k]);
+    for (0..R) |i| for (0..taps.slots) |k|
+        try std.testing.expectEqual(trueX(i), ot[i * taps.slots + k]);
 }
 
 /// In-process ranks sharing one tap buffer (the local or gather exchange): split gathers residual rows by copy.
@@ -191,7 +191,7 @@ fn runShared(world: usize, R: usize, cut: []const [2]usize, split: bool) !void {
     var bs: [3]Buffers = undefined;
     var rk: [3]Rank = undefined;
     var xstore: [3][MAXR]u64 = undefined;
-    var ostore: [MAXR * taps.layers.len]u64 = undefined;
+    var ostore: [MAXR * taps.slots]u64 = undefined;
     for (0..world) |r| {
         ws[r] = makeWeights(world, r);
         const xb = base(1 + r);
@@ -201,14 +201,14 @@ fn runShared(world: usize, R: usize, cut: []const [2]usize, split: bool) !void {
         dev.add(xb, 4 * taps.hidden * 2, 1, xstore[r][0..R]);
     }
     const ob = base(99);
-    @memset(ostore[0 .. R * taps.layers.len], POISON);
-    dev.add(ob, taps.layers.len * taps.hidden * 2, taps.layers.len, ostore[0 .. R * taps.layers.len]);
+    @memset(ostore[0 .. R * taps.slots], POISON);
+    dev.add(ob, taps.slots * taps.hidden * 2, taps.slots, ostore[0 .. R * taps.slots]);
     const stream: cuda.Stream = .{ .d = &drv, .handle = @ptrFromInt(1) };
     const f: Forward = .{ .d = &drv, .m = undefined, .stream = stream, .ranks = rk[0..world], .exchange = .local, .split = split, .ring = false };
     const t: taps.Taps = .{ .f = .{ .d = &drv, .handle = @ptrFromInt(tap_fn) }, .out = ob };
     for (taps.layers) |j| try pieces_mod.tapPieces(&f, t, j, cut);
     try pieces_mod.shareTaps(&f, t, cut);
-    try expectComplete(ostore[0 .. R * taps.layers.len], R);
+    try expectComplete(ostore[0 .. R * taps.slots], R);
 }
 
 /// One Forward a rank (the NCCL exchange): split taps its own rows, then shareTaps all-gathers through the fake wire.
@@ -223,7 +223,7 @@ fn runNccl(world: usize, R: usize, cut: []const [2]usize, split: bool, ring: boo
     var fwd: [3]Forward = undefined;
     var tp: [3]taps.Taps = undefined;
     var xstore: [3][MAXR]u64 = undefined;
-    var ostore: [3][MAXR * taps.layers.len]u64 = undefined;
+    var ostore: [3][MAXR * taps.slots]u64 = undefined;
     for (0..world) |r| {
         ws[r] = makeWeights(world, r);
         const xb = base(1 + r);
@@ -232,8 +232,8 @@ fn runNccl(world: usize, R: usize, cut: []const [2]usize, split: bool, ring: boo
         for (0..R) |i| xstore[r][i] = if (!split or ownerOf(i, cut, world) == r) trueX(i) else POISON;
         dev.add(xb, 4 * taps.hidden * 2, 1, xstore[r][0..R]);
         const ob = base(100 + r);
-        @memset(ostore[r][0 .. R * taps.layers.len], POISON);
-        dev.add(ob, taps.layers.len * taps.hidden * 2, taps.layers.len, ostore[r][0 .. R * taps.layers.len]);
+        @memset(ostore[r][0 .. R * taps.slots], POISON);
+        dev.add(ob, taps.slots * taps.hidden * 2, taps.slots, ostore[r][0 .. R * taps.slots]);
         const comm: cuda.nccl.Comm = @ptrFromInt(r + 1);
         fwd[r] = .{ .d = &drv, .m = undefined, .stream = .{ .d = &drv, .handle = @ptrFromInt(1) }, .ranks = rk[r .. r + 1], .exchange = .{ .nccl = .{ .lib = &lib, .comm = comm } }, .split = split, .ring = ring };
         tp[r] = .{ .f = .{ .d = &drv, .handle = @ptrFromInt(tap_fn) }, .out = ob };
@@ -244,7 +244,7 @@ fn runNccl(world: usize, R: usize, cut: []const [2]usize, split: bool, ring: boo
         try pieces_mod.shareTaps(&fwd[r], tp[r], cut);
     }
     var outs: [3][]u64 = undefined;
-    for (0..world) |r| outs[r] = ostore[r][0 .. R * taps.layers.len];
+    for (0..world) |r| outs[r] = ostore[r][0 .. R * taps.slots];
     wire.replay(outs[0..world]);
     for (0..world) |r| try expectComplete(outs[r], R);
 }
@@ -294,7 +294,7 @@ test "GLM prompt taps: the pre-patch whole-chunk tap leaves non-owner rows poiso
     var bs: [3]Buffers = undefined;
     var rk: [3]Rank = undefined;
     var xstore: [3][MAXR]u64 = undefined;
-    var ostore: [MAXR * taps.layers.len]u64 = undefined;
+    var ostore: [MAXR * taps.slots]u64 = undefined;
     for (0..world) |r| {
         ws[r] = makeWeights(world, r);
         const xb = base(1 + r);
@@ -304,14 +304,14 @@ test "GLM prompt taps: the pre-patch whole-chunk tap leaves non-owner rows poiso
         dev.add(xb, 4 * taps.hidden * 2, 1, xstore[r][0..R]);
     }
     const ob = base(99);
-    @memset(ostore[0 .. R * taps.layers.len], POISON);
-    dev.add(ob, taps.layers.len * taps.hidden * 2, taps.layers.len, ostore[0 .. R * taps.layers.len]);
+    @memset(ostore[0 .. R * taps.slots], POISON);
+    dev.add(ob, taps.slots * taps.hidden * 2, taps.slots, ostore[0 .. R * taps.slots]);
     const stream: cuda.Stream = .{ .d = &drv, .handle = @ptrFromInt(1) };
     const t: taps.Taps = .{ .f = .{ .d = &drv, .handle = @ptrFromInt(tap_fn) }, .out = ob };
     // the old path tapped the whole chunk from rank 0's residual, which at TP>1 holds only rank 0's rows
     for (taps.layers) |j| try t.at(stream, j, rk[0].b.x, 0, R);
     var poisoned = false;
-    for (0..R) |i| if (ownerOf(i, cut, world) != 0 and ostore[i * taps.layers.len] != trueX(i)) {
+    for (0..R) |i| if (ownerOf(i, cut, world) != 0 and ostore[i * taps.slots] != trueX(i)) {
         poisoned = true;
     };
     try std.testing.expect(poisoned);
