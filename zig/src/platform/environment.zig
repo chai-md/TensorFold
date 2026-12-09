@@ -4,8 +4,8 @@ pub const valid_cases = @import("environment_valid_cases.zig");
 const sys = @import("sys.zig");
 const words = @import("environment_words.zig");
 pub const Error = error{InvalidEnvironment};
-pub const Scope = enum { common, cuda, metal, xpu, slide, hooks, dsv41, gemma4, drama3, glm, flashnext, nemotron, minimax_m3, chat, hub };
-pub const Kind = enum { u32, u64, size, percent, positive, device, segments, mib, bit_width, word, prompt, flag, toggle, real, positive_real, signed_real, range, path, parallel, names, pairs, word_set, pair };
+pub const Scope = enum { common, cuda, metal, xpu, cpu, slide, hooks, dsv41, gemma4, drama3, glm, flashnext, nemotron, minimax_m3, chat, hub, model_switch, stage };
+pub const Kind = enum { u32, u64, size, percent, positive, device, segments, mib, bit_width, word, prompt, flag, toggle, real, positive_real, signed_real, range, path, parallel, names, pairs, word_set, pair, peers, layout };
 /// The release from which the server refuses the rank aliases: the one after the release that first ships the flags.
 pub const alias_retire = "1.4.0";
 pub const Rule = struct {
@@ -63,6 +63,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_X_DRAFT_CACHE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_X_DRAFT_CACHE_DIR", .scope = .cuda, .kind = .path, .forms = "cache directory path without control characters" },
     .{ .name = "TF_X_DRAFT_ATTN_KV", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
+    .{ .name = "TF_X3_COPY_CAP", .scope = .common, .kind = .size, .first_digit = true, .blank_default = false, .forms = "a whole native-size copy draft cap (unset is off; zero removes the copied continuation)" },
     .{ .name = "TF_X_DRAFT_GATHER", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_TP_HOST_SYNC", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; both Flash Next TP ranks use CPU publication and shared-event command buffers)" },
     .{ .name = "TF_INK2_GPU_TOKENS", .scope = .metal, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 enables Inkling plain decode GPU token flights)" },
@@ -72,7 +73,6 @@ const stock_rules = [_]Rule{
     .{ .name = "TENSORFOLD_KOLIBRI_GRAPHS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 runs Kolibri-1's one-row decode steps and multi-row decode rounds eager, with the same tokens)" },
     .{ .name = "TENSORFOLD_KOLIBRI_COUNTERS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 counts Kolibri's launches per layer, host side, and runs steps and rounds eager)" },
     .{ .name = "TF_CUDA_POOL_AFTER_WARMUP", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; size an idle Qwen DFlash2 device pool after warm-up)" },
-    .{ .name = "TF_CUDA_TFQ5_SHAPE_SPLITK", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; 1 picks CUDA TFQ5 decode split-K from the shape alone, so 2-8 row sums match one-row runs)" },
     .{ .name = "TF_GRAMMAR_HEAD_SUBSET", .scope = .nemotron, .kind = .flag, .forms = "0 or 1 (default 0; Metal Bolt grammar head)" },
     .{ .name = "TF_GRAMMAR_HEAD_SUBSET_MAX", .scope = .nemotron, .kind = .u32, .forms = "maximum legal tokens (default 512; 0 disables the subset)" },
     .{ .name = "TF_QWEN_KV_HOST_GIB", .scope = .cuda, .kind = .u64, .min = 1, .max = std.math.maxInt(u64) >> 30, .forms = "positive whole GiB fitting an unsigned 64-bit byte count; blank or unset: one full KV window" },
@@ -84,9 +84,12 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_BATCH_DRAWS", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (0 restores per-stream Flash Next row draws; default 1)" },
     .{ .name = "TF_QWEN35_ATTN_ALL_ROWS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 runs exact all-length BF16 rows for multi-row Qwen decode windows)" },
     .{ .name = "TF_QWEN35_GPU_ACCEPT", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 accepts Qwen drafted verify windows on the GPU tree round)" },
+    .{ .name = "TF_CUDA_VOLTA_FP16", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0 refuses Qwen on sm_70; 1 accepts its FP16 target math)" },
     .{ .name = "TF_CUDA_QWEN_PROMPT_STAGES2", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; exact two-stage GB10 Qwen affine-4 prompt tiles at N5120 K17408 or K6144)" },
+    .{ .name = "TF_QWEN3_CUDA_ONE_ROW", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 lets a Qwen3 CUDA 1-row projection take a probed second cuBLASLt algorithm)" },
     .{ .name = "TF_CACHE_WHY", .scope = .common, .kind = .flag, .forms = "0 or 1 (1 adds tensorfold.prompt_cache to each reply: why its prompt resumed no further)" },
     .{ .name = "TF_EXPLAIN", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0; one chosen kernel/path line per operation group and shape class)" },
+    .{ .name = "TF_VULKAN_BF16_ADD_FIX", .scope = .common, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0 keeps main's Vulkan bf16 add; 1 selects the corrected add for small and subnormal operands)" },
     .{ .name = "TF_STARTUP_RECEIPT", .scope = .common, .kind = .flag, .forms = "0 or 1 (opt-in startup and first completion receipts)" },
     .{ .name = "TF_SHARED_PRICE_LOG", .scope = .common, .kind = .flag, .forms = "0 or 1 (1 logs the shared plain price, a line a round)" },
     .{ .name = "TENSORFOLD_DEVICE_CHECK", .scope = .common, .kind = .flag, .forms = "0 or 1 (0 skips serve's device-profile check; default 1)" },
@@ -106,6 +109,9 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_RANK_SECRET_FILE", .scope = .common, .kind = .path, .forms = "a path without control characters to a file only its owner can read, holding 32 bytes to 4 KiB of key" },
     .{ .name = "TENSORFOLD_CUDA_KERNELS", .scope = .cuda, .kind = .path, .forms = "a captured kernel set's folder without control characters, or native for the engine's own kernels" },
     .{ .name = "TF_NCCL_LIB", .scope = .cuda, .kind = .path, .forms = "an NCCL library path without control characters, or blank for libnccl.so.2" },
+    .{ .name = "TF_QWEN35_CPU_THREADS", .scope = .cpu, .kind = .positive, .max = 255, .forms = "a whole number from 1 to 255 (CPU worker threads beside the engine thread; unset: the logical CPUs less one)" },
+    .{ .name = "TF_QWEN35_CPU_WINDOWS", .scope = .cpu, .kind = .flag, .forms = "0 or 1" },
+    .{ .name = "TF_QWEN35_CPU_TRACE", .scope = .cpu, .kind = .flag, .forms = "0 or 1" },
     .{ .name = "TF_CUDA_DEVICE", .scope = .cuda, .kind = .device, .trim = " ", .forms = "a whole GPU ordinal from 0 to 4294967295, or empty for the default" },
     .{ .name = "TF_CUDA_SCHED", .scope = .cuda, .kind = .word, .trim = " \t", .words = &.{ "auto", "spin", "yield", "blocking" }, .forms = "auto, spin, yield or blocking (how the host waits for the GPU; unset keeps the driver's auto)" },
     .{ .name = "TF_CUDA_SEGMENTS", .scope = .cuda, .kind = .segments, .trim = " ", .forms = "a whole number from 1 to 4, or empty for the default" },
@@ -124,6 +130,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_DENSE_DECODE_GRAPH", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 enables decode step CUDA graphs in cuda_dense; default 1)" },
     .{ .name = "TF_QMMF_HALF_BN", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 adds FP4, FP8 and FP8G half tiles below two blocks an SM; default 0)" },
     .{ .name = "TF_QMMF_PROMPT16_SMALLM", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0 keeps the classic FP8 prompt tile; 1 enables the 16-row tile only on SM120 with 82 physical SMs and admitted shapes)" },
+    .{ .name = "TF_DENSE_ROWS_COLS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 opts in to column-batched dense_rows variants when available; default 0)" },
     .{ .name = "NCCL_GRAPH_FILE", .scope = .cuda, .kind = .path, .forms = "a path without control characters to an NCCL topology graph XML file" },
     // Qwen 3.5 CUDA and HIP settings, read through this table:
     .{ .name = "TENSORFOLD_MEMORY_RESERVE_GIB", .scope = .cuda, .kind = .real, .forms = "a finite GiB amount (the HIP admission's floor and the memory's size still bound it)" },
@@ -137,6 +144,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_LORA_CACHE_MIB", .scope = .cuda, .kind = .mib, .forms = "a positive whole MiB count fitting a native byte size, or empty for 4096 MiB: what MOSS-Image's cached runtime LoRAs may hold on the device" },
     .{ .name = "TF_LORA_DIR", .scope = .cuda, .kind = .path, .forms = "a folder without control characters holding MOSS-Image's runtime LoRAs (default: the checkpoint's loras folder)" },
     .{ .name = "TF_NO_TREES", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 keeps the CUDA drafter's chains only)" },
+    .{ .name = "TF_LILICORR_DRAFTER", .scope = .cuda, .kind = .path, .forms = "the live drafter audit's checkpoint directory without control characters" },
     .{ .name = "TF_DFLASH_QL_SPAN", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 drafts a ModelOpt NVFP4 or FP8 head over the DFlash2 spans)" },
     .{ .name = "TF_DFLASH_GRAPH", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 replays DFlash2 holds and live absorbs from CUDA graphs)" },
     .{ .name = "TF_QWEN_DRAFT_FULL_HEAD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; 0 restores the split head for a mixed-width DFlash2 hold)" },
@@ -156,6 +164,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_IMPRINT_MIN_NEW_TOKENS", .scope = .common, .kind = .u32, .first_digit = true, .forms = "a whole minimum new token delta from 0 to 4294967295 between incremental imprint writes (0 disables)" },
     .{ .name = "TF_IMPRINT_MIN_TURNS", .scope = .common, .kind = .u32, .first_digit = true, .forms = "a whole minimum request turn count from 0 to 4294967295 between incremental imprint writes (0 disables)" },
     .{ .name = "TF_PROMPT_INTERMEDIATE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
+    .{ .name = "TF_Q35_DFLASH_CONTEXT_HOLD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; short-context N15 proposal duration experiment)" },
     .{ .name = "TF_Q35_DFLASH_ABSORB_BATCH", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_Q35_DFLASH_TRACE", .scope = .cuda, .kind = .path, .forms = "a JSONL output path without control characters (unset or blank: no DFlash proposal trace)" },
     .{ .name = "TENSORFOLD_LFM2_KV_PAGES", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (unset leases pool pages)" },
@@ -169,6 +178,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_CANONICAL_ROPE", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0; 1 opts remaining Gemma 4 and Qwen vision tables into canonical rotary words)" },
     .{ .name = "TF_DRAMA_PREFILL_ROWS", .scope = .drama3, .kind = .u32, .trim = " ", .forms = "whole prompt rows a chunk, 1 through 1024 (checked when a Drama 3 checkpoint opens)" },
     .{ .name = "TF_DRAMA_REFERENCE_CACHE", .scope = .drama3, .kind = .u32, .trim = " ", .forms = "kept reference states, 0 (off) through 16 (checked when a Drama 3 checkpoint opens)" },
+    .{ .name = "TF_QWEN4_CUDA_EXL3", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; 1 admits Qwen4 EXL3 checkpoints on native CUDA using BF16 activations and KV)" },
     .{ .name = "TF_QWEN4_EXPERT_BLOCKS", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 0, also when blank: Qwen4's batched TFP6 expert kernels and one-thread router; 1 runs the expert blocks before M5 and the one-threadgroup router)" },
     .{ .name = "TF_QWEN4_EXPERT_BLOCKS_CHECK", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 0; with TF_QWEN4_EXPERT_BLOCKS=1, 1 runs both Qwen4 TFP6 expert paths and logs the words that differ)" },
     .{ .name = "TF_QWEN4_PROFILE", .scope = .metal, .kind = .u64, .forms = "a whole decode-token count (default 0, off; 1 reports every 64 tokens)" },
@@ -180,6 +190,8 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_Q27_PHASE_TRACE", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 logs drafted-round GPU/host timestamps; default 0)" },
     .{ .name = "TF_Q27_DFLASH_ADAPTIVE_BLOCK", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 lets a lone Qwen3.8-27B stream's DFlash2 block take 8 or 16 rows from its landed depth; default 0)" },
     .{ .name = "TF_Q27_DFLASH_ABSORB_BATCH", .scope = .metal, .kind = .flag, .forms = "0 or 1 (default 0; 1 absorbs a shared round's DFlash2 taps for all streams in one pass)" },
+    .{ .name = "TF_Q27_STACK_ROWS", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 batches mixed-stack prompt rows; default 0)" },
+    .{ .name = "TF_Q27_FIVE_BYTES", .scope = .metal, .kind = .flag, .forms = "0 or 1 (1 uses 5-bit byte-code prompt products; default 0)" },
     .{ .name = "TF_HEAD_GEOMETRY", .scope = .metal, .kind = .size, .forms = "a whole nonnegative native-size geometry count" },
     .{ .name = "TF_PROMPT_ROWS", .scope = .metal, .kind = .prompt, .forms = "a multiple of 16 from 128 to 2048 for native serving" },
     .{ .name = "TF_ANE_COLUMNS", .scope = .metal, .kind = .u32, .forms = "a whole column count from 0 to 4294967295 (0 disables the share)" },
@@ -246,12 +258,15 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_QWEN_LAZY_SAVE", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_QWEN_LAZY_SAVE_VERIFY", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_QWEN_STARTS_MERGE", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0)" },
+    .{ .name = "TF_QWEN4_FAST_PROJ", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables exact-order vectorized Qwen4 weight-only projection kernels on Metal and CUDA)" },
+    .{ .name = "TF_QWEN4_FUSED_ARGMAX", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0; 1 enables exact fused BF16 LM-head greedy argmax on Metal and CUDA)" },
     .{ .name = "TF_GLM_PROMPT_STEPS", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
     .{ .name = "TF_GLM_SHARED", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
     .{ .name = "TF_GLM_WIDE_EXPERT_TILE", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_GLM_PRICED_WINDOWS", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_GLM_DSEL", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
     .{ .name = "TF_GLM_GRAPHS", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
+    .{ .name = "TF_GLM_INDEX_SHARE", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_GLM_DSCORES", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
     .{ .name = "TF_GLM_GATHER_POST", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_GLM_SHARED_EXPERT", .scope = .glm, .kind = .flag, .forms = "0 or 1 (default 1)" },
@@ -268,6 +283,8 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_GLM_EXPERT_FORM", .scope = .glm, .kind = .word, .words = &.{ "classic", "factored" }, .forms = "classic or factored at every width (unset races the two at each width when a build first loads)" },
     .{ .name = "TF_GLM_KEEP_SEQS", .scope = .glm, .kind = .flag, .forms = "0 or 1" },
     .{ .name = "TF_GLM_KV_SPLIT", .scope = .glm, .kind = .word, .words = &.{ "0", "off", "1", "on" }, .forms = "0, off, 1 or on" },
+    .{ .name = "TF_FLASHNEXT_PDL", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; CUDA sm_90 or later)" },
+    .{ .name = "TF_FLASHNEXT_HIP_TAIL_GRAPH", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; HIP one stream and rank with graphs enabled)" },
     .{ .name = "TF_FLASHNEXT_PROMPT_BF16", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_WINDOW_GRAPH", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_WINDOW_GRAPH_PARITY", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0)" },
@@ -282,6 +299,7 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_BATCH_HEADS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_SAMPLED_HEADS", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_SHARED_SIDE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
+    .{ .name = "TF_FLASHNEXT_ROUTED_PLAN", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 0; 1 excludes the shared-only item from one-rank CUDA routed plans)" },
     .{ .name = "TF_FLASHNEXT_HC_FUSE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_READOUT_FUSED", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (default 1)" },
     .{ .name = "TF_FLASHNEXT_KEEP_LATE", .scope = .flashnext, .kind = .flag, .forms = "0 or 1 (unset or blank leaves it unset)" },
@@ -327,9 +345,9 @@ const stock_rules = [_]Rule{
     .{ .name = "TF_FLASHNEXT_TOP_K", .scope = .flashnext, .kind = .u32, .forms = "a whole top-k count from 0 to 4294967295 (default 20)" },
     .{ .name = "TF_FLASHNEXT_REPEAT", .scope = .flashnext, .kind = .size, .forms = "a whole decode repeat count (default 1)" },
     .{ .name = "TF_FLASHNEXT_SEED", .scope = .flashnext, .kind = .u64, .blank_default = false, .forms = "a whole unsigned 64-bit sampling seed (unset keeps sampling off)" },
-} ++ @import("environment_deepseek.zig").rules(Rule);
+} ++ @import("environment_deepseek.zig").rules(Rule) ++ @import("environment_nemotron_rules.zig").rules;
 
-pub const rules = stock_rules ++ @import("environment_safe_rules.zig").rules ++ @import("environment_dsv41_rules.zig").rules ++ @import("environment_inkling2_rules.zig").rules(Rule);
+pub const rules = stock_rules ++ @import("environment_safe_rules.zig").rules ++ @import("environment_dsv41_rules.zig").rules ++ @import("environment_inkling2_rules.zig").rules(Rule) ++ @import("environment_stage_rules.zig").rules;
 /// An alias the server refuses at `version` (semantic versions; a pre-release is before its release), else null.
 pub fn retired(name: []const u8, version: []const u8) ?Rule {
     for (rules) |r| if (std.mem.eql(u8, name, r.name)) {
@@ -388,6 +406,7 @@ pub fn parse(name: []const u8, raw: ?[]const u8) Error!?u64 {
     if (r.kind == .path) return if (for (text) |ch| {
         if (ch < 0x20 or ch == 0x7f) break true;
     } else false) error.InvalidEnvironment else 0;
+    if (r.kind == .peers or r.kind == .layout) return try words.listed(r.kind, text);
     // a real travels as its f64 bits and a range as lo above hi; `value` and `range` decode them
     if (isReal(r.kind)) return @bitCast(try real(r, text));
     if (r.kind == .range) {

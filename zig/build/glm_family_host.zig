@@ -2,12 +2,16 @@
 const std = @import("std");
 
 pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mods: anytype, step: *std.Build.Step) void {
+    const mtp_shared = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "shared head costs:", "GLM sampler rule:", "GLM sampler PROB" } }));
+    b.step("test-glm-mtp-shared-host", "Shared MTP dispatch, retry guards and exact sampler rules without a GPU").dependOn(&mtp_shared.step);
     const sampler_prob = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM sampler PROB output"} }));
     const sampler_prob_step = b.step("test-glm-sampler-prob-host", "GLM CUDA sampler output pointer and storage without a GPU");
     sampler_prob_step.dependOn(&sampler_prob.step);
     step.dependOn(&sampler_prob.step);
     // GLM CUDA's startup watcher (named phases, a warning while NCCL init or a load blocks), from cuda.zig's room
     b.step("test-startup-watch-host", "Blocked startup phase warnings without a driver or communicator").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"startup watcher:"} })).step);
+    const repetition = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM repetition:"} }));
+    b.step("test-glm-repetition-host", "Full-prefix repetition history, target rows and TP refusal without devices").dependOn(&repetition.step);
     const host = b.graph.host;
     @import("page_disk_host.zig").files(b, mods, step);
     const gather_post = b.step("test-glm-gather-post-host", "Actual RoCE post ABI, shape refusals and GLM rank agreement without a GPU");
@@ -37,7 +41,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     const exl3_run = b.addRunArtifact(b.addTest(.{ .root_module = exl3, .filters = &.{"GLM EXL3 prompt:"} }));
     b.step("test-glm-exl3-prompt-host", "Actual EXL3 whole prompt calls, shared-slot ABI and scratch without a GPU").dependOn(&exl3_run.step);
     step.dependOn(&exl3_run.step);
-    inline for (.{ .{ "test-glm-link-transport-host", "zig/glm_link_transport_host.zig" }, .{ "test-glm-kv-uncached-host", "zig/glm_kv_uncached_host.zig" }, .{ "test-glm-lane-costs-host", "zig/glm_lane_costs_host.zig" } }) |entry| {
+    inline for (.{ .{ "test-glm-link-transport-host", "zig/glm_link_transport_host.zig" }, .{ "test-glm-logit-gather-host", "zig/glm_logit_gather_host.zig" }, .{ "test-glm-sampler-many-host", "zig/glm_sampler_many_host.zig" }, .{ "test-glm-kv-uncached-host", "zig/glm_kv_uncached_host.zig" }, .{ "test-glm-lane-costs-host", "zig/glm_lane_costs_host.zig" } }) |entry| {
         const checks = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
             .root_source_file = b.path(entry[1]),
             .target = host,
@@ -88,12 +92,12 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     const index_emulated = b.addRunArtifact(index_emulate);
     index_emulated.expectExitCode(0);
     b.step("test-glm-index-emulate", "GLM's prompt indexer kernels as host C++ against a plain top-K and a model of tf_glm_scores").dependOn(&index_emulated.step);
-    const rev25 = b.step("test-glm-rev25-host", "REV25 E6/E8 host bytes and opt-in environment coverage");
-    const rev25_emulated = b.addRunArtifact(index_emulate);
-    rev25_emulated.addArg("--rev25");
-    rev25_emulated.expectExitCode(0);
-    rev25.dependOn(&rev25_emulated.step);
-    rev25.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "GLM index:", "GLM strict env:", "TF_GLM_INDEX_SPLIT:", "GLM REV25 E8:" } })).step);
+    const direct_gather = b.step("test-glm-rev25-host", "GLM index and direct-gather host bytes and opt-in environment coverage");
+    const direct_emulated = b.addRunArtifact(index_emulate);
+    direct_emulated.addArg("--rev25");
+    direct_emulated.expectExitCode(0);
+    direct_gather.dependOn(&direct_emulated.step);
+    direct_gather.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "GLM index:", "GLM strict env:", "TF_GLM_INDEX_SPLIT:", "GLM direct gather:" } })).step);
     const kv8_run = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM FP8 KV:"} }));
     b.step("test-glm-fp8-kv-host", "GLM latent cache layout, mode agreement and recorded CUDA launches without devices").dependOn(&kv8_run.step);
     const regions_run = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{ "GLM KV split:", "TF_GLM_KV_SPLIT:", "GLM strict env:" } }));
@@ -112,6 +116,7 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     b.step("test-glm-pages-host", "Actual GLM page ownership, refusal and rollback without devices").dependOn(&pages_run.step);
     step.dependOn(&pages_run.step);
     const api = glm.import_table.get("engine_api").?; // the family's own (the shared store's types): one module, one set of types
+    const admit_mod = b.createModule(.{ .root_source_file = b.path("zig/src/native/cuda_admit.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "engine_api", .module = api }} });
     const adapter = b.createModule(.{ .root_source_file = b.path("zig/src/native/cuda_prompt_pages.zig"), .target = host, .link_libc = true, .imports = &.{ .{ .name = "core", .module = mods.core }, .{ .name = "engine_api", .module = api } } });
     const image_cache = b.createModule(.{ .root_source_file = b.path("zig/glm_image_cache_host.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "glm", .module = glm }, .{ .name = "cuda", .module = cuda }, .{ .name = "lanes", .module = mods.lanes }, .{ .name = "core", .module = mods.core }, .{ .name = "prompt_pages", .module = adapter } } });
     const image_cache_run = b.addRunArtifact(b.addTest(.{ .root_module = image_cache }));
@@ -121,10 +126,13 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
     const page_contract_run = b.addRunArtifact(b.addTest(.{ .root_module = page_contract, .filters = &.{"GLM page contract:"} }));
     b.step("test-glm-page-contract-host", "GLM paged contract case and planted-control inventory without devices").dependOn(&page_contract_run.step);
     step.dependOn(&page_contract_run.step);
-    const admission = b.createModule(.{ .root_source_file = b.path("zig/glm_admission_host.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "glm", .module = glm }, .{ .name = "lanes", .module = mods.lanes }, .{ .name = "engine_api", .module = api } } });
+    const admission = b.createModule(.{ .root_source_file = b.path("zig/glm_admission_host.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "glm", .module = glm }, .{ .name = "lanes", .module = mods.lanes }, .{ .name = "engine_api", .module = api }, .{ .name = "cuda_admit", .module = admit_mod } } });
     const admission_run = b.addRunArtifact(b.addTest(.{ .root_module = admission, .filters = &.{"GLM CUDA admission:"} }));
     b.step("test-glm-admission-host", "Real GLM admission capabilities through the lane worker without GPU work").dependOn(&admission_run.step);
     step.dependOn(&admission_run.step);
+    const admit_refuse_run = b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"GLM CUDA admission:"} }));
+    b.step("test-glm-admit-refuse-host", "GLM's window and page admission refusals before any pass or rank step, without a GPU").dependOn(&admit_refuse_run.step);
+    step.dependOn(&admit_refuse_run.step);
     const bridge = b.createModule(.{ .root_source_file = b.path("zig/src/native/cuda_glm_page_disk.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "glm_cuda", .module = glm }, .{ .name = "cuda", .module = cuda }, .{ .name = "engine_api", .module = api } } });
     const page_native = b.createModule(.{ .root_source_file = b.path("zig/glm_page_disk_host.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "page_bridge", .module = bridge }, .{ .name = "engine_api", .module = api }, .{ .name = "glm", .module = glm }, .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = mods.core } } });
     const page_native_run = b.addRunArtifact(b.addTest(.{ .root_module = page_native, .filters = &.{"page disk GLM:"} }));

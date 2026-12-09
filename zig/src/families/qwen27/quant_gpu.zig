@@ -8,10 +8,11 @@ const profile = @import("core").gpu_profile;
 const qk = lane.qk;
 const quant_source = @import("quant_source.zig");
 const quant_simd = @import("quant_simd.zig");
+const quant_bytes = @import("quant_bytes.zig");
+const quant_stack = @import("quant_stack.zig");
 pub const Ref = projection.Ref;
 /// Group sums the input's producer wrote: XS[group * stride + row], in the lane projection's order.
 pub const Sums = struct { ref: Ref, stride: u32 };
-
 /// Whether plain matrices take qk; off, a reg copy takes tf_lane_reg, else tf_lane_pair: every choice, the same words.
 pub var qk_rows: bool = true;
 pub const Key = quant_source.Key;
@@ -40,6 +41,7 @@ pub const Kernels = struct {
     pair_twins: std.AutoHashMapUnmanaged([2]usize, bool) = .empty,
     /// Set around prompt chunks: prompt rows take projection.promptSplit, decoded rows the decode split.
     prompt: bool = false,
+    stack_rows: bool = false, // TF_Q27_STACK_ROWS: mixed-stack prompt batching is an explicit opt-in
     /// Set on `longPrompt` chips: chunks past a short entry's capacity take one dispatch on a separate long key.
     long_prompt: bool = false,
     lanes: std.AutoHashMapUnmanaged(Key, lane.Projection) = .empty,
@@ -60,11 +62,21 @@ pub const Kernels = struct {
     sn_xs128_mode: bool = false,
     exlr8: ?(if (@hasDecl(@import("core"), "exlr8")) @import("exlr8_gpu.zig").Runtime else void) = null,
     sn_xs128: ?(if (@hasDecl(@import("core"), "sensenova_loop")) struct { x: Ref, sums: @import("core").sensenova_loop.linear_gpu.Sums } else void) = null,
+    exl3: ?(if (@hasDecl(@import("core"), "exl3_projection")) @import("exl3.zig").Gpu else void) = null,
     /// qk's pipelines, made at the first plain matrix's quant.
     qks: ?qk.Pipelines = null,
     /// Optional --myelin hot-swap dispatch hook; null leaves static baseline execution byte-for-byte unchanged.
     myelin: ?MyelinHook = null,
     myelin_open: ?MyelinOpenHook = null,
+    /// A stack's lane member writes its prompt rows here; `stack_pipeline` places them at the stack's stride.
+    stage: ?mtl.Buffer = null,
+    stage_bytes: usize = 0,
+    stack_pipeline: ?mtl.Pipeline = null,
+    /// Byte-code matrices' kernels per [n, k, sk], their row sums' kernel, and the sums' buffer.
+    byte_pipelines: std.AutoHashMapUnmanaged([3]u32, mtl.Pipeline) = .empty,
+    byte_sums: ?mtl.Pipeline = null,
+    sums_stage: ?mtl.Buffer = null,
+    sums_bytes: usize = 0,
 
     pub fn setResident(k: *Kernels, hook: ?mtl.ResidencySet.Follow) void {
         var it = k.lanes.valueIterator();
@@ -73,13 +85,13 @@ pub const Kernels = struct {
             if (hook) |f| mtl.resident.fields.apply(p, f, true);
         }
         if (comptime @hasDecl(@import("core"), "exlr8")) if (k.exlr8) |r| r.resident(k.residency, hook);
+        quant_stack.follow(k, hook);
         k.residency = hook;
     }
 
     pub fn joined(k: *Kernels, p: *const lane.Projection) void {
         if (k.residency) |f| mtl.resident.fields.apply(p, f, true);
     }
-
     pub fn deinit(k: *Kernels) void {
         k.setResident(null);
         if (comptime @hasDecl(@import("core"), "exlr8")) {
@@ -104,11 +116,16 @@ pub const Kernels = struct {
         var it = k.cache.valueIterator();
         while (it.next()) |p| p.deinit();
         k.cache.deinit(k.allocator);
-        if (comptime @hasDecl(@import("core"), "sensenova_loop")) {
-            if (k.sn) |*s| s.deinit();
-        }
+        if (comptime @hasDecl(@import("core"), "sensenova_loop")) if (k.sn) |*s| s.deinit();
+        if (comptime @hasDecl(@import("core"), "exl3_projection")) if (k.exl3) |*ex| ex.deinit();
+        if (k.stage) |b| b.deinit();
+        if (k.stack_pipeline) |p| p.deinit();
+        var byte_it = k.byte_pipelines.valueIterator();
+        while (byte_it.next()) |p| p.deinit();
+        k.byte_pipelines.deinit(k.allocator);
+        if (k.byte_sums) |p| p.deinit();
+        if (k.sums_stage) |b| b.deinit();
     }
-
     fn get(k: *Kernels, key: Key) !mtl.Pipeline {
         var cache_key = key;
         if (!cache_key.xs) cache_key.xs_group = 0;
@@ -140,25 +157,22 @@ pub const Kernels = struct {
 
     fn xsGroup(k: *const Kernels, width: u32) u16 {
         if (!k.device.tensorUnits()) return 0;
+        if (comptime @hasDecl(@import("core"), "exl3_projection")) if (k.exl3 != null) return 0;
         if (k.sn_xs128_mode) return if (width % 128 == 0) 128 else 0;
         return 64;
     }
-
     /// Encodes the product without ordering its output; the caller barriers before dependent reads or writes.
     pub fn quant(k: *Kernels, input_encoder: mtl.ComputeEncoder, p: projection.Linear, x: Ref, xs: ?Sums, dims: Ref, y: Ref, rows: u32) !void {
         return k.quantSkip(input_encoder, p, x, xs, dims, y, rows, 0);
     }
-
     /// `quant` over input groups [cut[0], cut[0] + cut[1]) only, into fp32 partial sums.
     pub fn quantCut(k: *Kernels, input_encoder: mtl.ComputeEncoder, p: projection.Linear, x: Ref, xs: Sums, dims: Ref, y: Ref, rows: u32, cut: [2]u32) !void {
         return k.quantImpl(input_encoder, p, x, xs, dims, y, rows, 0, cut);
     }
-
     /// `quant` over a fused two-half projection (the MLP's gate_up) without the first `skip` tiles of each half.
     pub fn quantSkip(k: *Kernels, input_encoder: mtl.ComputeEncoder, p: projection.Linear, x: Ref, xs: ?Sums, dims: Ref, y: Ref, rows: u32, skip: u32) !void {
         return k.quantImpl(input_encoder, p, x, xs, dims, y, rows, skip, .{ 0, 0 });
     }
-
     fn quantImpl(k: *Kernels, input_encoder: mtl.ComputeEncoder, p: projection.Linear, x: Ref, xs: ?Sums, dims: Ref, y: Ref, rows: u32, skip: u32, cut: [2]u32) !void {
         if (comptime @hasDecl(@import("core"), "sensenova_loop")) {
             if (p.sn) |s| {
@@ -167,10 +181,13 @@ pub const Kernels = struct {
                 return @import("loop.zig").encodeSn(&k.sn.?, k.profiler, input_encoder, s, x, sn_xs, y, rows, k.prompt);
             }
         }
+        if (comptime @hasDecl(@import("core"), "exl3_projection")) if (p.exl3) |ex| {
+            if (skip > 0 or cut[1] > 0) return error.BadCoreProjectionRows;
+            return k.exl3.?.encode(k.profiler, input_encoder, ex, x, y, rows);
+        };
         if (p.runs.len > 0) return @import("quant_runs.zig").encode(k, input_encoder, p, x, xs, dims, y, rows, skip, cut);
         return k.quantOne(input_encoder, p, x, xs, dims, y, rows, skip, cut);
     }
-
     /// The lane projection a launch of `p` takes, compiled from source and cached the first time its key is seen.
     fn laneEntry(
         k: *Kernels,
@@ -218,7 +235,6 @@ pub const Kernels = struct {
         }
         return entry;
     }
-
     /// Whether `p`'s rows from a 128-row boundary take the dispatches a whole pass makes there (the prompt tail).
     pub fn blockRows(k: *const Kernels, p: projection.Linear) bool {
         if (p.exlr8 != null) return false;
@@ -228,10 +244,9 @@ pub const Kernels = struct {
         if (p.raw) |raw| return raw.bits != 4 and k.tiled(raw);
         return true;
     }
-
     /// Compiles at load the decode-row pipeline a later `quant` of `p` takes (for shapes no target layer uses).
     pub fn prepareDecode(k: *Kernels, p: projection.Linear) !void {
-        if (p.exlr8 != null or p.runs.len > 0 or p.raw != null or p.tile != 32 or k.prompt) return;
+        if (p.exlr8 != null or p.sn != null or p.exl3 != null or p.runs.len > 0 or p.raw != null or p.tile != 32 or k.prompt) return;
         // decoded rows never take the long key (longKey needs prompt rows)
         if (p.plain and qk_rows) {
             if (k.qks == null) k.qks = qk.Pipelines.init(k.allocator, k.device);
@@ -246,6 +261,10 @@ pub const Kernels = struct {
             if (skip != 0 or cut[1] != 0) return error.QwenExlr8PartialProjection;
             return k.exlr8.?.encode(input_encoder, w, .{ .buf = x.buffer, .off = x.offset }, .{ .buf = y.buffer, .off = y.offset }, rows, p.n);
         };
+        if (p.bytes) {
+            if (skip > 0 or cut[1] > 0) return error.BadCoreProjectionRows;
+            return quant_bytes.product(k, input_encoder, p, x, y, rows, p.n);
+        }
         if ((skip > 0 or cut[1] > 0) and p.raw != null) return error.BadCoreProjectionRows;
         if (skip > 0 and (p.raw != null or skip >= p.n / 64)) return error.BadCoreProjectionRows;
         if (p.raw) |raw| if (raw.bits != 4 and k.tiled(raw)) {
@@ -272,7 +291,6 @@ pub const Kernels = struct {
         span.shape = .{ .n = p.n, .k = p.k, .sk = sk, .bits = p.bits };
         errdefer span.cancel();
         const e = span.encoder;
-
         _ = dims;
         if (rows == 0 or rows > @import("gpu_frame.zig").max_rows or p.tile != 32) return error.BadCoreProjectionRows;
         if (p.raw) |raw| {
@@ -399,16 +417,13 @@ pub const Kernels = struct {
         e.dispatchThreads(mtl.Size.of(width / 64, padded(rows), 1), d.tg(@min(width / 64, 256), 1, 1));
         try span.end();
     }
-
     pub fn norm(k: *Kernels, input_encoder: mtl.ComputeEncoder, h: Ref, residual: ?Ref, weight: Ref, eps: Ref, dims: Ref, combined: Ref, out: Ref, xs: Ref, width: u32, rows: u32) !void {
         return k.normShift(input_encoder, h, residual, weight, eps, dims, combined, out, xs, width, rows, false);
     }
-
     pub fn normShift(k: *Kernels, input_encoder: mtl.ComputeEncoder, h: Ref, residual: ?Ref, weight: Ref, eps: Ref, dims: Ref, combined: Ref, out: Ref, xs: Ref, width: u32, rows: u32, shift: bool) !void {
         var span = profile.begin(k.profiler, input_encoder, .norm);
         errdefer span.cancel();
         const e = span.encoder;
-
         const xs_group = k.xsGroup(width);
         const xs_on = xs_group != 0;
         const d = try k.getOpen(.{ .kind = if (residual != null) .norm else .input_norm, .k = width, .xs = xs_on, .xs_group = xs_group, .shift = shift }, rows);
@@ -443,7 +458,6 @@ pub const Kernels = struct {
         e.dispatchThreads(mtl.Size.of(128, hidden, 1), mtl.Size.of(128, 1, 1));
         try span.end();
     }
-
     /// `mlp` over 64-column groups from `first`; gate/up below `columns` come from the Neural Engine's planes.
     pub fn mlpAne(k: *Kernels, input_encoder: mtl.ComputeEncoder, gate: Ref, up: Ref, dims: Ref, out: Ref, xs: Ref, planes: Ref, hidden: u32, width: u32, columns: u32, rows: u32, first: u32, groups: u32) !void {
         var span = profile.begin(k.profiler, input_encoder, .activation);
@@ -455,7 +469,6 @@ pub const Kernels = struct {
         e.dispatchGroups(mtl.Size.of(groups, padded(rows), 1), mtl.Size.of(64, 1, 1));
         try span.end();
     }
-
     /// Add the ANE fp16 partial to the GPU fp32 partial for these rows, rounding once to bf16.
     pub fn addAne(k: *Kernels, input_encoder: mtl.ComputeEncoder, partial: Ref, planes: Ref, y: Ref, hidden: u32, width: u32, columns: u32, rows: u32, base: u32) !void {
         var span = profile.begin(k.profiler, input_encoder, .copy);
@@ -467,12 +480,10 @@ pub const Kernels = struct {
         e.dispatchThreads(mtl.Size.of(hidden, rows, 1), mtl.Size.of(256, 1, 1));
         try span.end();
     }
-
     pub fn mlp(k: *Kernels, input_encoder: mtl.ComputeEncoder, gate: Ref, up: Ref, dims: Ref, out: Ref, xs: Ref, width: u32, rows: u32) !void {
         var span = profile.begin(k.profiler, input_encoder, .activation);
         errdefer span.cancel();
         const e = span.encoder;
-
         const xs_group = k.xsGroup(width);
         const xs_on = xs_group != 0;
         const grp_w: u32 = if (xs_group == 128) 128 else 64;
@@ -497,10 +508,8 @@ pub const Kernels = struct {
         try span.end();
     }
 };
-
 /// A norm's output of this many rows or more gets tf_sq_fits's words: prompt chunks, not decode or verify rows.
 pub const half_rows = 64;
-
 /// A norm's output, its rows and width: the words in `Kernels.fits_words` are its.
 const Fits = struct { x: Ref, rows: u32, k: u32 };
 

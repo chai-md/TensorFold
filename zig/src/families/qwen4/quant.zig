@@ -3,14 +3,16 @@ const std = @import("std");
 const f = @import("fields.zig");
 const keys = @import("core").quant.keys;
 pub const Format = enum { bf16, mlx4, mlx8, fp8, nvfp4 };
+pub const Exl3Codebook = enum { inst3, mcg, mul1 };
 pub const Recipe = struct { format: Format = .bf16, group: usize = 0 };
 pub const Config = struct {
     block: f.Object = .empty,
-    mode: enum { bf16, mlx, modelopt } = .bf16,
+    mode: enum { bf16, mlx, modelopt, exl3 } = .bf16,
+    exl3_codebook: Exl3Codebook = .mul1,
     default: Recipe = .{},
 
     pub fn validateUsed(c: Config, projections: std.StringHashMapUnmanaged(void), p: *f.Problem) !void {
-        if (c.mode == .bf16) return;
+        if (c.mode == .bf16 or c.mode == .exl3) return;
         const block = if (c.mode == .modelopt) blk: {
             const v = c.block.get("quantized_layers") orelse return;
             break :blk try f.object(v, "quantized_layers", p);
@@ -22,7 +24,7 @@ pub const Config = struct {
     }
 
     pub fn of(c: Config, name: []const u8, p: *f.Problem) !Recipe {
-        if (c.mode == .bf16) return .{};
+        if (c.mode == .bf16 or c.mode == .exl3) return .{};
         const wanted = keys.canonical(name);
         const block = if (c.mode == .modelopt and c.block.get("quantized_layers") != null)
             try f.object(c.block.get("quantized_layers").?, "quantized_layers", p)
@@ -98,6 +100,20 @@ pub fn parse(root: f.Object, text: f.Object, p: *f.Problem) !Config {
         if (v != .null) return p.reject(key);
     };
     const method = o.get("quant_method");
+    if (method != null and f.word(method.?, "exl3")) {
+        const cb = o.get("codebook") orelse return p.reject("quantization_config.codebook");
+        const codebook: Exl3Codebook = if (f.word(cb, "mul1"))
+            .mul1
+        else if (f.word(cb, "mcg"))
+            .mcg
+        else if (f.word(cb, "inst3") or f.word(cb, "3inst"))
+            .inst3
+        else
+            return p.reject("quantization_config.codebook");
+        if (o.get("out_scales")) |v| if (v != .null and !f.word(v, "always") and !f.word(v, "auto") and !f.word(v, "never"))
+            return p.reject("quantization_config.out_scales");
+        return .{ .mode = .exl3, .exl3_codebook = codebook };
+    }
     if (method == null or f.word(method.?, "mlx") or f.word(method.?, "affine")) {
         const default = try mlx(o, null, p);
         return .{ .block = o, .mode = .mlx, .default = default };

@@ -10,7 +10,7 @@ fn site(comptime file: []const u8, comptime sig: []const u8, comptime v: []const
     return .{ .file = file, .src = @embedFile(file), .sig = sig, .v = v, .decl = @embedFile(decl), .ty = ty };
 }
 
-/// Every non-test create of a struct with defaults (D1314's sweep) at its init; a new by-hand init belongs here.
+/// Every non-test create of a struct with defaults at its init; a new by-hand init belongs here.
 const sites = [_]Site{
     site("src/cuda/roce.zig", "fn setup(g: *Gather", "g", "src/cuda/roce.zig", "Gather"),
     site("src/native/inkling2.zig", "pub fn open(a: std.mem.Allocator", "h", "src/native/inkling2.zig", "Host"),
@@ -72,7 +72,7 @@ const sites = [_]Site{
     site("src/families/nemotron/model.zig", "pub fn load(allocator: std.mem.Allocator", "m", "src/families/nemotron/model.zig", "Model"),
     site("src/families/nemotron/train.zig", "pub fn init(gpa: std.mem.Allocator", "t", "src/families/nemotron/train.zig", "Trainer"),
     site("src/families/nemotron/hip/engine.zig", "pub fn load(gpa: std.mem.Allocator", "e", "src/families/nemotron/hip/engine.zig", "Engine"),
-    site("src/core/rows_prefetch.zig", "pub fn start(f: *Prefetch", "rd.?", "src/core/rows_prefetch.zig", "Read"),
+    site("src/core/rows_prefetch.zig", "pub fn start(f: *Prefetch", "rd", "src/core/rows_prefetch.zig", "Read"),
     site("src/hip/comm/group.zig", "pub fn join(gpa: std.mem.Allocator", "g", "src/hip/comm/group.zig", "Joined"),
     site("src/fabric/mcdma.zig", "fn start(self: *Endpoint", "self", "src/fabric/mcdma.zig", "Endpoint"),
 };

@@ -35,6 +35,7 @@ const glm_exl3_tests = @import("glm_exl3_tests.zig");
 const glm_kda_pad_check = @import("glm_kda_pad_check.zig");
 const glm_vision_tests = @import("glm_vision_tests.zig");
 const glm_index_check = @import("glm_index_check.zig");
+const glm_index_share_check = @import("glm_index_share_check.zig");
 const carveout_tests = @import("carveout_tests.zig");
 const nvfp4_tests = @import("nvfp4_tests.zig");
 const modelopt_tests = @import("modelopt_tests.zig");
@@ -191,9 +192,21 @@ fn compileContractGlue() !void { // the contract glue's device path, built with 
     try compileInkling2Contracts();
 }
 fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
+    if (std.mem.eql(u8, cmd, "qwen4-exl3-contract")) {
+        if (rest.len != 0) return error.Qwen4DeviceArguments;
+        return @import("contract_weight_only_suite.zig").exl3(gpu);
+    }
+    if (std.mem.eql(u8, cmd, "qwen4-exl3-logits")) {
+        if (rest.len != 2) return error.Qwen4DeviceArguments;
+        return @import("qwen4_exl3_logits.zig").run(gpu, rest[0], rest[1]);
+    }
     if (std.mem.eql(u8, cmd, "qwen4")) {
         if (rest.len != 0) return error.Qwen4DeviceArguments;
         return @import("qwen4_tests.zig").run(gpu);
+    }
+    if (std.mem.eql(u8, cmd, "qwen4-fast-projection")) {
+        if (rest.len != 0) return error.Qwen4DeviceArguments;
+        return @import("contract_weight_only_fast.zig").run(gpu);
     }
     if (std.mem.eql(u8, cmd, "sample-adversarial")) return sample_nucleus_tests.adversarial(gpu);
     if (std.mem.eql(u8, cmd, "sample-bench")) return sample_nucleus_tests.bench(gpu);
@@ -295,9 +308,15 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "ernie5_5-model")) return @import("ernie5_5_model.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-decode")) return @import("ernie5_5_decode.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-window")) return @import("ernie5_5_window.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "ernie5_5-taps")) return @import("ernie5_5_taps.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "ernie5_5-dspark")) return @import("ernie5_5_dspark.zig").run(gpu, if (rest.len > 0) rest[0] else null);
+    if (std.mem.eql(u8, cmd, "ernie5_5-drafted")) return @import("ernie5_5_drafted.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ernie5_5-tp")) return @import("ernie5_5_tp.zig").run(gpu, try arg(rest, 0), try std.fmt.parseInt(c_int, try arg(rest, 1), 10), try std.fmt.parseInt(c_int, try arg(rest, 2), 10));
     if (std.mem.eql(u8, cmd, "ernie5_5-long")) return @import("ernie5_5_long.zig").run(gpu, try arg(rest, 0), try std.fmt.parseInt(usize, try arg(rest, 1), 10));
     if (std.mem.eql(u8, cmd, "ernie5_5-moe")) return @import("contract_ernie5_5_moe.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "ernie5_5-dsp-tap")) return @import("contract_ernie5_5_dsp_tap.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "ernie5_5-dsp-pick")) return @import("contract_ernie5_5_dsp_pick.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "ernie5_5-tfq6")) return @import("ernie5_5_tfq6.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "gigachat4-norm")) return @import("contract_gigachat4_norm.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "gigachat4-norm-ckpt")) return @import("contract_gigachat4_norm.zig").runCheckpoint(gpu, try arg(rest, 0));
     if (std.mem.eql(u8, cmd, "projection-f32")) return projection_f32_tests.run(gpu);
@@ -318,6 +337,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "glm-mm-bench")) return @import("glm_mm_bench.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "glm-pdl-order")) return @import("glm_pdl_order.zig").run(gpu, if (rest.len > 0) rest[0] else null);
     if (std.mem.eql(u8, cmd, "glm-index-check")) return glm_index_check.run(gpu);
+    if (std.mem.eql(u8, cmd, "glm-index-share-check")) return glm_index_share_check.run(gpu);
     if (std.mem.eql(u8, cmd, "glm-kv-host-slots")) return glm_kv_host_slots.run(gpu);
     if (std.mem.eql(u8, cmd, "glm-vision")) return glm_vision_tests.run(gpu, try arg(rest, 0), try arg(rest, 1), try arg(rest, 2), try arg(rest, 3));
     if (std.mem.eql(u8, cmd, "modelopt")) return modelopt_tests.run(gpu);
@@ -441,6 +461,8 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "ricursive-tp2-contract")) return @import("contract_ricursive_tp2.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "ricursive-tp2-draft-contract")) return @import("contract_ricursive_tp2_draft.zig").run(gpu);
     if (std.mem.eql(u8, cmd, "idol-contract")) return @import("contract_idol.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "uocr-contract")) return @import("contract_uocr.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "uocr-decode")) return @import("uocr_decode.zig").run(gpu, rest);
     if (std.mem.eql(u8, cmd, "tree")) return tree_tests.run(gpu);
     if (std.mem.eql(u8, cmd, "block")) return block_tests.run(gpu);
     if (std.mem.eql(u8, cmd, "window")) return window_tests.run(gpu);
@@ -460,6 +482,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "glm-solo-check")) return glm_solo_tests.soloCheck(gpu, try arg(rest, 0), try arg(rest, 1), try std.fmt.parseInt(c_int, try arg(rest, 2), 10), try std.fmt.parseInt(c_int, try arg(rest, 3), 10), try arg(rest, 4));
     if (std.mem.eql(u8, cmd, "glm-keep-seqs-check")) return glm_keep_seqs_tests.keepSeqsCheck(gpu, try arg(rest, 0), try arg(rest, 1), try std.fmt.parseInt(c_int, try arg(rest, 2), 10), try std.fmt.parseInt(c_int, try arg(rest, 3), 10));
     if (std.mem.eql(u8, cmd, "glm-tap-split-check")) return glm_tap_tests.tapSplitCheck(gpu, try arg(rest, 0), try arg(rest, 1), try std.fmt.parseInt(c_int, try arg(rest, 2), 10), try std.fmt.parseInt(c_int, try arg(rest, 3), 10), try arg(rest, 4));
+    if (std.mem.eql(u8, cmd, "glm-mtp-shared-check")) return @import("glm_mtp_shared_tests.zig").run(gpu, try arg(rest, 0), if (rest.len > 1) try std.fmt.parseInt(c_int, rest[1], 10) else 0, if (rest.len > 2) try std.fmt.parseInt(c_int, rest[2], 10) else 1, if (rest.len > 3) rest[3] else null);
     if (std.mem.eql(u8, cmd, "glm-synth")) {
         const kind = if (rest.len > 1) std.meta.stringToEnum(glm_synth.Kind, rest[1]) orelse return error.UnknownCommand else .nvfp4;
         return glm_synth.run(gpu, try arg(rest, 0), kind);
@@ -485,12 +508,14 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "kolibri11-picks")) return kolibri11_sparse.picks(gpu, rest);
     if (std.mem.eql(u8, cmd, "kolibri11-forced")) return kolibri11_sparse.forced(gpu, rest);
     if (std.mem.eql(u8, cmd, "nvfp4-round")) return @import("nvfp4_round_tests.zig").run(gpu);
+    if (std.mem.eql(u8, cmd, "kolibri11-long")) return @import("kolibri11_long.zig").run(gpu, rest);
     if (std.mem.eql(u8, cmd, "kolibri-full")) return kolibri_tests.full(gpu, try arg(rest, 0), try arg(rest, 1), try arg(rest, 2));
     if (std.mem.eql(u8, cmd, "kolibri-drafter-resume")) return @import("kolibri_drafter_tests.zig").resumed(gpu, try arg(rest, 0), try arg(rest, 1), try arg(rest, 2), try arg(rest, 3));
     if (std.mem.eql(u8, cmd, "kolibri-audit-counts")) return @import("kolibri_audit.zig").counts(gpu, rest);
     if (std.mem.eql(u8, cmd, "kolibri-audit-taps")) return @import("kolibri_audit.zig").taps(gpu, rest);
     if (std.mem.eql(u8, cmd, "kolibri11-attn-ref")) return @import("kolibri11_attn_ref.zig").run(gpu, try arg(rest, 0), try arg(rest, 1), try arg(rest, 2));
     if (std.mem.eql(u8, cmd, "kolibri11-tile-bench")) return @import("kolibri11_tile_bench.zig").run(gpu, try arg(rest, 0), try arg(rest, 1), try arg(rest, 2));
+    if (std.mem.eql(u8, cmd, "inkling2-unpack-exhaustive")) return @import("inkling2_unpack_tests.zig").run(gpu, if (rest.len > 0) rest[0] else null);
     if (std.mem.eql(u8, cmd, "inkling2-serving")) return @import("inkling2_serving_tests.zig").run(gpu, try arg(rest, 0), try arg(rest, 1));
     if (std.mem.eql(u8, cmd, "inkling2-dspark-serving")) return @import("inkling2_dspark_serving.zig").run(gpu, try arg(rest, 0), try arg(rest, 1));
     if (std.mem.eql(u8, cmd, "kolibri-pages")) return @import("kolibri_pages_tests.zig").pages(gpu, rest);

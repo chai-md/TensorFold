@@ -89,6 +89,7 @@ pub const LaneHost = struct {
     priority_age_ns: i96 = 0, // a background request older than this may precede foreground work (0: FIFO)
     finals: std.ArrayList(usize) = .empty,
     pressure: ?@import("memory_pressure.zig").Governor = null, // OS memory pressure (lane_host_pressure.zig); null: off
+    stall: @import("lane_stall.zig").Watch = .{}, // --stall-seconds' sentinel over the work scopes below; off: no thread
     activity: ?@import("lane_activity.zig").Activity = null, // owned work scopes for a backend's watchdog; null: off
     weight_release: ?@import("lane_activity.zig").WeightRelease = null, // restore before admission, release at idle
     failure: ?@import("lane_activity.zig").Failure = null, // hears a round's or request's error; null: off
@@ -134,6 +135,7 @@ pub const LaneHost = struct {
     pub fn stop(h: *LaneHost) void {
         rows_host.drainThread(h);
         reply_keep.detach(h);
+        h.stall.stop();
         ledger.checkIdle(h); // the engine thread has ended every job
         ledger.uncount(h); // a paged pool outlives the host: its own pages admit it again
         rows_host.close(h);
@@ -184,17 +186,11 @@ pub const LaneHost = struct {
         .load = load.attach,
         .memory_op = memory_host.call,
         .myelin = @import("lane_host_myelin.zig").apiFn,
+        .configure_stall = @import("lane_host_stall.zig").configure,
     };
-    const scored_vtable: Engine.VTable = blk: {
-        var v = plain_vtable;
-        v.score = scoring.score;
-        break :blk v;
-    };
-    const decided_vtable: Engine.VTable = blk: {
-        var v = scored_vtable;
-        v.decide = scoring.decide;
-        break :blk v;
-    };
+
+    const scored_vtable = @import("lane_host_vtable.zig").scoring(plain_vtable, scoring.score, null);
+    const decided_vtable = @import("lane_host_vtable.zig").scoring(plain_vtable, scoring.score, scoring.decide);
 
     /// The family's queue as a keepalive target, when it set one.
     fn keepaliveFn(ctx: *anyopaque) ?api.keepalive.Target {
@@ -214,6 +210,7 @@ pub const LaneHost = struct {
 
     fn submitFn(ctx: *anyopaque, id: Id, request: *const Request, sink: Sink) api.SubmitError!void {
         const h = self(ctx);
+        if (h.stall.unhealthy.load(.acquire)) return error.Closed;
         if (@import("lane_prompt_only.zig").refuses(h, request)) return error.InvalidRequest;
         const job = h.gpa.create(Job) catch return error.Busy;
         job.* = .{ .host = h, .id = id, .request = request, .sink = sink, .submitted = std.Io.Clock.awake.now(h.io).toNanoseconds() };
@@ -222,10 +219,10 @@ pub const LaneHost = struct {
         h.mutex.lockUncancelable(h.io);
         defer @import("lane_host_status.zig").publish(h); // a reader sees the queue at once, after the unlock below
         defer h.unlock();
-        const unavailable = h.closing.load(.acquire) or (if (h.health) |source| !source.read(source.ctx) else false);
-        if (unavailable or h.stale.load(.acquire) or pressure.refuses(h)) {
+        const unavailable = h.closing.load(.acquire) or h.stall.unhealthy.load(.acquire) or (if (h.health) |source| !source.read(source.ctx) else false);
+        if (admit.queueFull(h.queued.items.len) or unavailable or h.stale.load(.acquire) or pressure.refuses(h)) {
             h.gpa.destroy(job);
-            return if (unavailable) error.Closed else if (h.stale.load(.acquire)) error.Stale else error.MemoryPressure;
+            return if (admit.queueFull(h.queued.items.len)) error.Busy else if (unavailable) error.Closed else if (h.stale.load(.acquire)) error.Stale else error.MemoryPressure;
         }
         try @import("lane_activity.zig").restore(h, job);
         var at = h.queued.items.len; // foreground before background, each in arrival order (the Python job queue's priority)
@@ -294,7 +291,7 @@ pub const LaneHost = struct {
         if (emitted.len > job.delivered) {
             if (job.stream.logprobs != null) emit(job, .{ .logprobs = job.stream.rows.items[job.delivered..emitted.len] });
             emit(job, .{ .tokens = emitted[job.delivered..] });
-            status.noteDecoded(h, emitted.len - job.delivered, job.delivered == 0);
+            status.noteDecoded(h, job, emitted.len);
             job.delivered = emitted.len;
         }
     }
@@ -381,10 +378,19 @@ pub const LaneHost = struct {
     /// The next queued request a lane is free for, moved to the admitted list (`failed`: it was finished instead).
     pub fn takeJob(h: *LaneHost) Taken {
         h.lock();
-        // a request past a whole class is refused first: no lane need free; else none free, or a pool's head waits
-        const at = admit.refused(h) orelse admit.pick(h) orelse {
+        // a request past a whole class is refused first; else pick refuses over-window/table or chooses a runnable job
+        const at = if (admit.refused(h)) |r| r else switch (admit.pick(h) orelse {
             h.unlock();
             return .none;
+        }) {
+            .admit => |a| a,
+            .refuse => |r| { // it can never fit: finished here, before any pass or rank step; its reason was computed once
+                const job = h.queued.orderedRemove(r.at);
+                h.load.failures[@backingInt(load.Failure.prompt_too_large)] += 1;
+                h.unlock();
+                h.finish(job, .failed, r.why);
+                return .failed;
+            },
         };
         if (ledger.never(h, h.queued.items[at])) |why| { // past the budget alone or a class: no release makes it fit
             const job = h.queued.orderedRemove(at);

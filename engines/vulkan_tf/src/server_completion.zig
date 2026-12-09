@@ -260,6 +260,12 @@ pub const Methods = struct {
         }
         const avail_tokens: usize = @as(usize, max_ctx) - prompt_ids.len;
         const max_tokens_clamped: u32 = @intCast(@min(max_tokens, avail_tokens));
+        if (self.ctx) |ctx| ctx.requested_context = @intCast(prompt_ids.len);
+        if (self.backend == .inkling2) {
+            const ink2 = self.backend.inkling2;
+            if (ink2.global_pages == null and prompt_ids.len > ink2.global_ring)
+                try ink2.prepareGlobalKvCapacity(@intCast(prompt_ids.len));
+        }
 
         const EmitCtx = @import("server_emit.zig").Emitter.Context();
 
@@ -276,6 +282,7 @@ pub const Methods = struct {
         defer emit_ctx.deinit();
 
         if (stream) {
+            self.stream_started = true;
             _ = net.sendAll(sock, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
         }
 
@@ -283,10 +290,12 @@ pub const Methods = struct {
             sampling.frequency_penalty != 0.0 or sampling.presence_penalty != 0.0;
         const is_greedy = (sampling.temperature <= 1e-6) and !has_penalties;
 
+        var think = @import("think_budget.zig").ofRequest(self.a, obj, self.tok, self.backend == .inkling2, self.backend == .inkling2 and self.backend.inkling2.hasDSpark());
         const gen_opts = model_mod.GenOptions{
             .max_tokens = max_tokens_clamped,
             .sampling = sampling,
             .stop_on_eos = true,
+            .think = if (think) |*b| b else null,
         };
 
         var stats: model_mod.GenStats = .{};

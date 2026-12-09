@@ -17,7 +17,7 @@ const Fixture = struct {
 
     fn init(f: *Fixture) !void {
         const device: mtl.Device = .{ .allocations = &f.allocations };
-        f.model = .{ .gpa = a, .device = device, .queue = .{ .recorder = &f.recorder }, .config = undefined, .checkpoint = undefined, .kernels = undefined, .weights = undefined };
+        f.model = .{ .gpa = a, .device = device, .queue = .{ .recorder = &f.recorder }, .ane = null, .config = undefined, .checkpoint = undefined, .kernels = undefined, .weights = undefined };
         f.model.kernels = try family.kernels.load(device);
         f.model.weights.embedding = try f.linear(c.vocab, c.hidden);
         f.model.weights.separate_head = null;
@@ -135,6 +135,8 @@ test "Qwen Metal schedule: fused concurrent launches, serial opt-out, piecewise 
     for ([_][]const u8{ "qwen35_delta_qkv_zab", "qwen35_attention_qkv", "qwen35_head_norms", "qwen35_gate_up_act" }) |name|
         try std.testing.expect(count(&f, name) > 0);
     try std.testing.expectEqual(@as(usize, 2), count(&f, "qwen35_argmax"));
+    try std.testing.expectEqual(@as(usize, 0), count(&f, "qwen35_ane_pack"));
+    try std.testing.expectEqual(@as(usize, 0), count(&f, "qwen35_ane_merge"));
 
     var fast_dispatches: usize = 0;
     for (f.recorder.events[0..f.recorder.n]) |event| fast_dispatches += @intFromBool(!event.barrier);
@@ -153,6 +155,8 @@ test "Qwen Metal schedule: fused concurrent launches, serial opt-out, piecewise 
     try std.testing.expectEqual(@as(usize, 0), count(&f, "barrier"));
     try std.testing.expectEqual(@as(usize, 0), count(&f, "qwen35_argmax"));
     const serial_dispatches = f.recorder.n;
+    try std.testing.expectEqual(@as(usize, 0), count(&f, "qwen35_ane_pack"));
+    try std.testing.expectEqual(@as(usize, 0), count(&f, "qwen35_ane_merge"));
     try std.testing.expectEqual(fast_dispatches + 5 * c.layers - 2, serial_dispatches);
 
     reset(&f, &caches, missing);

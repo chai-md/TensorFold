@@ -2,8 +2,13 @@
 
 #include "contract_controls.cu"
 #include "contract_prompt16_controls.cuh"
+#include "contract_repetition_controls.cuh"
 #include "contract_js_controls.cuh"
+#include "contract_uocr_decoder.cuh"
+#include "contract_uocr_vision.cuh"
+#include "contract_uocr_glue.cuh"
 #include "contract_dense_controls.cuh"
+#include "contract_dense_rows_controls.cuh"
 #include "contract_lfm3_controls.cuh"
 #include "contract_experts_bf16_controls.cuh"
 #include "contract_nemo_audio_controls.cuh"
@@ -23,3 +28,4 @@
 #include "contract_hy4_mla_paged_controls.cuh"
 #include "contract_hy4_index_paged_controls.cuh"
 #include "contract_inkling2_controls.cuh"
+#include "contract_wrows_controls.cuh"

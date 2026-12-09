@@ -25,9 +25,14 @@ pub const metal_tfq6_block_controls = @import("metal_tfq6_block_controls.zig");
 pub const metal_tfq6_sources = @import("metal_tfq6_sources.zig");
 pub const metal_tfq6_plan = @import("metal_tfq6_plan.zig");
 pub const metal_tfq6_layout = @import("metal_tfq6_layout.zig");
+pub const metal_exl3 = @import("metal_exl3.zig");
+pub const metal_exl3_nax = @import("metal_exl3_nax.zig");
+pub const metal_bf16_moe = @import("metal_bf16_moe.zig");
+pub const moe_metal = @import("moe_metal.zig");
 pub const metal_experts = @import("metal_experts.zig");
 pub const metal_gpu = @import("metal_gpu.zig");
 pub const cuda_tfq6_pack = @import("cuda_tfq6_pack.zig");
+pub const exl3_checkpoint = @import("exl3_checkpoint.zig");
 pub const cuda_gpu = @import("cuda_gpu.zig");
 pub const exlr8_release = @import("exlr8_release.zig");
 pub const metal_dflash2_kernels = @import("metal_dflash2_kernels.zig");
@@ -85,6 +90,9 @@ test {
     _ = qsa_backward;
     _ = metal_control;
     if (@hasDecl(@import("core"), "tfq6_format")) _ = metal_tfq6_layout;
+    _ = @import("ane_policy.zig");
+    _ = @import("ane_policy_test.zig");
+    _ = @import("ane_share.zig");
     _ = @import("rotary_table.zig");
     _ = @import("node_capture_test.zig");
     _ = @import("cuda_node_test.zig");
@@ -137,6 +145,8 @@ test {
     _ = @import("core").safetensors.mapped_tables;
     _ = @import("arithmetic_test.zig");
     _ = @import("../../../tests/qwen4/weight_only_test.zig");
+    _ = @import("../../../tests/qwen4/weight_only_fast_test.zig");
+    _ = @import("../../../tests/qwen4/fused_argmax_contract_test.zig");
     _ = @import("../../../tests/qwen4/hc_activation_test.zig");
     _ = @import("../../../tests/qwen4/pointwise_test.zig");
     _ = @import("../../../tests/qwen4/pointwise_contract_test.zig");
@@ -153,6 +163,7 @@ test {
     _ = @import("../../../tests/qwen4/ple_native_contract_test.zig");
     _ = @import("../../../tests/qwen4/projection_contract_test.zig");
     _ = @import("loop4hc_runtime_test.zig");
+    _ = @import("exl3_checkpoint_test.zig");
     _ = @import("hybrid_ngram");
 }
 pub const moe_quant = @import("moe_quant.zig");

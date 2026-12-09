@@ -5,6 +5,7 @@ const index_cuda = @import("cuda_index.zig");
 const mhc_cuda = @import("cuda_mhc.zig");
 const head_cuda = @import("cuda_head.zig");
 const moe_cuda = @import("cuda_moe.zig");
+const dspark_cuda = @import("cuda_dspark.zig");
 
 /// The modules the blocks launch from.
 pub const Kernels = struct {
@@ -25,6 +26,8 @@ pub const Kernels = struct {
     mx: cuda.experts.Mxfp4Experts,
     experts: cuda.Module, // the plan's kernels
     router: cuda.grouped.Router,
+    dsp: dspark_cuda.Dspark,
+    tfq: ?cuda.tfq6.Kernels = null, // TFQ v6 experts' module and batch room, for weights that carry them (withTfq6)
 
     pub fn load(d: *const cuda.Driver, sm: u32) !Kernels {
         var k: Kernels = undefined;
@@ -61,10 +64,20 @@ pub const Kernels = struct {
         k.experts = try cuda.Module.load(d, cuda.kernels.experts);
         errdefer k.experts.unload();
         k.router = try cuda.grouped.Router.resolve(k.experts);
+        k.dsp = try dspark_cuda.Dspark.load(d);
+        k.tfq = null;
         return k;
     }
 
+    /// TFQ v6's experts module, with batch room for `slots` (rows x top-k) picks a call.
+    pub fn withTfq6(k: *Kernels, d: *const cuda.Driver, slots: usize) !void {
+        if (k.tfq == null) k.tfq = try cuda.tfq6.Kernels.load(d);
+        try k.tfq.?.reserveMoeBatch(slots);
+    }
+
     pub fn unload(k: *Kernels) void {
+        k.dsp.unload();
+        if (k.tfq) |*t| t.unload();
         k.experts.unload();
         k.mx.unload();
         k.glue.unload();

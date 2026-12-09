@@ -62,7 +62,7 @@ See [the web launcher](web.md) for manual installation and unattended use.
 ## Parallel requests
 
 `--parallel N` caps active requests at N; extra requests wait for a free slot.
-Omitting the flag uses `--parallel auto`, which asks for up to eight streams as memory and the engine allow.
+Omitting the flag uses `--parallel auto`, which asks for up to 64 streams as memory and the engine allow.
 An explicit number is refused if the engine cannot fit that many streams.
 Read the engine's startup capacity line, such as `8 streams at once` on CUDA, for the count it accepted.
 With API authentication off, `/health` reports `live.connections` as active plus waiting requests and
@@ -139,7 +139,9 @@ The GLP flags are left out where the build cannot serve them (everything but Met
 | `--rope-yarn F` | YaRN context extension with this factor over the checkpoint's trained window, for Qwen3.5 and 3.6 on a CUDA build; other builds refuse the flag. |
 | `--loops N` | Passes over a looped model's recurrent block, from 1; without it the checkpoint's own count runs. Other builds refuse the flag. |
 | `--loop-adapter FILE` | Flash Next on CUDA: a Looped Qwen3.8-Flash-Next overlay (`.safetensors`, its `.json` sidecar beside it when present) whose core layers repeat `--loop-passes` times, each extra pass on its own DeltaNet and attention states, which prompt-cache states keep too (in memory only: `--learn-conversations` is refused at two passes or more). Other builds refuse the flag. |
-| `--loop-passes T` | The overlay's passes over its core layers, 1 to 8 (default 2). `1` does not load the overlay and serves the stock model's tokens. |
+| `--loop-passes T` | The overlay's passes over its core layers, 1 to 8 (default 2). `1` does not load the overlay and serves the stock model's tokens. Passes deeper than the sidecar's `num_passes` (the published overlay: 4) load with a warning: its pass and remaining conditioning slots past the trained depth were not trained. |
+| `--loop-cd-omega W` | The overlay's LoopCD-Hidden weight (default: the sidecar's `loop_cd_omega`, `0` in the published one; `0` is off and leaves the passes unchanged). At two passes or more the streams entering the first coda layer become `m + W (m - m_prev)`, `m_prev` the last pass's input (`loop_cd_ref` `prev`), rescaled to `m`'s per-token RMS (`loop_cd_rms_match`), on every token, prompt and drafts included. The overlay's card reports its best row at `--loop-passes 3 --loop-cd-omega 0.15`. |
+| `--loop-cd-ref prev\|first` | Which hidden state `--loop-cd-omega` extrapolates from: `prev` (default; the sidecar's `loop_cd_ref` sets the default) is the last pass's input, as the overlay's vLLM plugin does; `first` is pass 0's output, as the overlay's C++ engine does. The two are the same at two passes. `first` keeps one more bf16 row of the streams (20 KiB) for each row of a pass's scratch, allocated only with `first` and a weight other than 0. |
 | `--speed-up FILE` | Rank and link settings for two-Mac Flash Next or GLM serving. |
 | `--max-tokens N` | Default reply limit, 4096; requests can override it. |
 | `--temperature T` | Sampling temperature; zero requests greedy decoding. |
@@ -178,7 +180,7 @@ The GLP flags are left out where the build cannot serve them (everything but Met
 | `--register-redraw-st ST` | Drama speech only: draw a whole reply once more when a phrase after the first opens ST semitones above the other phrases' median opening; needs the two flags below. Unset by default: off, with no default for any of the three. See [speech redraws](speech-redraws.md#register). |
 | `--register-redraw-high PERCENT` | The share of that phrase's voiced frames that must lie above `--register-high-hz`. |
 | `--register-high-hz HZ` | The pitch line, 75 to 600 Hz, that marks a high register; calibrate it on your own voice. |
-| `--parallel N\|auto` | Cap active requests at N and queue the rest. Default `auto` asks for up to 8 as memory and the engine allow; an explicit count that cannot fit is refused. Read the accepted count at startup. |
+| `--parallel N\|auto` | Cap active requests at N and queue the rest. Default `auto` asks for up to 64 as memory and the engine allow; an explicit count that cannot fit is refused. Read the accepted count at startup. |
 | `--prompt-cache-gib GIB` | Retained-prefix budget; by default half the room left after streams on Metal and unified-memory CUDA (16 GiB floor where room permits), 8 GiB host snapshots on discrete CUDA, 16 GiB for Flash Next's batch host. An explicit value overrides it; 0 disables it. |
 | `--prompt-cache-over-cap` | Permit an explicit prefix budget past what 70% of RAM leaves once the server loads. |
 | `--learn` | Keep shared prompt prefixes on disk for new conversations to resume; the models are below the table. |
@@ -199,6 +201,7 @@ The GLP flags are left out where the build cannot serve them (everything but Met
 | `--compact-at auto\|FRACTION` | Turn on [context compaction](#context-compaction). `auto` compacts when the prompt and reply would pass the window minus a reserve. |
 | `--compact-keep TOKENS` | Recent tokens kept word for word when compacting; the default is 20,000 or a quarter of the window, whichever is smaller. |
 | `--compact-memory DIR` | Also keep each conversation's memory note as a Markdown file in DIR. |
+| `--media-jobs-dir DIR` | Enable durable asynchronous image jobs and store their checksummed receipts and PNG outputs in DIR; image models only. See [Durable image generation jobs](api.md#durable-image-generation-jobs). |
 | `--cortheon` | Cortheon's reasoning program and server-run web research for chat requests; see [Cortheon mode](cortheon.md). |
 | `--no-update-check` | Accepted compatibility switch; update the installed binary through its package manager. |
 | `--backend auto` | Use the backend compiled for the platform; `mlx` selects native Metal on macOS and `cuda` selects CUDA on Linux. |

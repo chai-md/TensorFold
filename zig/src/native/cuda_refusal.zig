@@ -3,11 +3,11 @@ const std = @import("std");
 const api = @import("engine_api");
 const nemotron = @import("nemotron");
 const qwen35 = @import("qwen35");
-pub const deepseek_release_message = "DeepSeek-V4.1 is not served by this release's CUDA server; its whole-model gate is #827";
+pub const deepseek_release_message = "DeepSeek-V4.1 is not served by this release's CUDA server; its native Metal path remains experimental";
 const glm_model_type = "glm5_next"; // GLM-5.3-Flash's (glm.cuda_native.model_type): its Options take mtp_confidence
 
-pub const Targets = struct { built_sm: ?u32, sms: []const u32 };
-
+pub const Targets = struct { built_sm: ?u32, sms: []const u32, with_kernels: bool = true };
+pub const productStartup = @import("cuda_sm70_refusal.zig").productStartup;
 /// Refuse unqualified Thor product combinations before dispatching to a model loader.
 pub fn sm110Startup(
     a: std.mem.Allocator,
@@ -56,8 +56,11 @@ pub fn sm110Product(a: std.mem.Allocator, io: std.Io, o: api.Open, moss_image: b
     return true;
 }
 
+const loopFlags = @import("cuda_loop_refusal.zig").check;
+
 /// Flags refused whatever the family; null when `o` may open.
 pub fn backend(o: api.Open) ?[]const u8 {
+    if (loopFlags(o)) |why| return why;
     if (std.mem.eql(u8, o.model_type, "sensenova_loop")) {
         if (o.loops) |count| if (count < 1 or count > 4) return "--loops: SenseNova Loop accepts a count from 1 to 4";
         if (o.vision != null) return "SenseNova Loop supports text only; image input and --vision are not supported";
@@ -92,8 +95,8 @@ pub fn backend(o: api.Open) ?[]const u8 {
     if (o.learn != null and !o.learn_conversations) return "--learn learns shared prompt prefixes on Macs only; CUDA keeps conversation states on disk with --learn-conversations: serve with it, or without --learn, --learn-dir or --learn-gib";
     if (o.speed_up != null) return "--speed-up links two Macs: serve without --speed-up on CUDA";
     if (o.prompt_cache_over_cap) return "--prompt-cache-over-cap lifts a Mac's 70% cap: on CUDA the prompt cache takes at most the memory the weights and streams leave, so serve without it";
-    // Fish and Qwen4 open outside family(), so their --tp is refused here
-    if (std.mem.eql(u8, o.model_type, "fish_omni") or std.mem.eql(u8, o.model_type, "zonos3") or std.mem.eql(u8, o.model_type, "qwen4") or std.mem.eql(u8, o.model_type, "qwen4_text"))
+    // Fish, Zonos3, Qwen4 and Unlimited-OCR-2 open outside family(), so their --tp is refused here
+    if (std.mem.eql(u8, o.model_type, "fish_omni") or std.mem.eql(u8, o.model_type, "zonos3") or std.mem.eql(u8, o.model_type, "qwen4") or std.mem.eql(u8, o.model_type, "qwen4_text") or std.mem.eql(u8, o.model_type, "unlimited-ocr"))
         if (unranked(o)) |why| return why;
     return null;
 }
@@ -161,7 +164,7 @@ pub fn family(comptime F: type, o: api.Open) ?[]const u8 {
     if (o.loops != null and !(@hasDecl(F, "Options") and @hasField(F.Options, "loops"))) return "--loops sets a looped model's recurrent passes (Dory's): this CUDA family has none; serve without it";
     if ((o.prompt_cache_gib orelse 0) > 0 and @import("cuda_kv_pool.zig").keepsNoPrompts(F)) return no_prompts;
     if (o.loop_adapter != null and !(@hasDecl(F, "Options") and @hasField(F.Options, "loop_adapter"))) return "--loop-adapter loads a Looped Qwen3.8-Flash-Next overlay: this CUDA family is not Flash Next; serve without it";
-    if (o.loop_passes != null and o.loop_adapter == null) return "--loop-passes sets --loop-adapter's passes: name the adapter too, or serve without it";
+    if (loopFlags(o)) |why| return why;
     // the prompt cache keeps the extra passes' slots (cuda_snap.zig Extra); their disk images do not exist yet
     if (o.loop_adapter != null and (o.loop_passes orelse 2) > 1 and o.learn_conversations) return "--loop-adapter at two passes or more keeps its prompt states in memory only: serve without --learn-conversations";
     return null;
@@ -366,11 +369,9 @@ test "a family with no head of its own words its --drafter refusal" {
     try std.testing.expectEqualStrings("--drafter: none yet", family(Headless, .{ .dir = "d", .model_type = "m", .drafter = "x" }) orelse "");
 }
 
-test "--loop-adapter keeps the prompt cache at any passes; disk states only at one pass" {
-    const F = @import("flashnext").native;
-    for ([_]?u32{ null, 1, 2, 3 }) |t| try std.testing.expect(family(F, .{ .dir = "d", .model_type = "qwen4_exp", .loop_adapter = "a", .loop_passes = t, .prompt_cache_gib = 4 }) == null);
-    try std.testing.expect(family(F, .{ .dir = "d", .model_type = "qwen4_exp", .loop_adapter = "a", .loop_passes = 1, .learn_conversations = true }) == null);
-    for ([_]?u32{ null, 2 }) |t| try std.testing.expectStringStartsWith(family(F, .{ .dir = "d", .model_type = "qwen4_exp", .loop_adapter = "a", .loop_passes = t, .learn_conversations = true }) orelse "", "--loop-adapter at two passes");
+test {
+    _ = @import("cuda_refusal_loop_cd_test.zig");
+    _ = @import("cuda_refusal_loop_adapter_test.zig");
 }
 
 test "--learn-conversations opens Nemotron, GLM-5.3-Flash and a family whose states declare a disk image, no other" {
@@ -512,7 +513,9 @@ test "GLM keeps its prompt states on disk with --learn-conversations alone, and 
 /// The scopes this open's startup check covers, from its flags and model type.
 fn startupFlags(o: api.Open) @import("sys").environment.Flags {
     const flashnext = @import("flashnext").native.model_type; // families/flashnext/cuda_lanes.zig declares it
-    return .{ .cuda = true, .slide = o.slide, .device = o.device, .segments = o.segments, .flashnext = std.mem.eql(u8, o.model_type, flashnext) };
+    const gemma4 = @import("gemma4_cuda"); // the 12B (native) and the 31B (native31)
+    const is_gemma4 = std.mem.eql(u8, o.model_type, gemma4.native.model_type) or std.mem.eql(u8, o.model_type, gemma4.native31.model_type);
+    return .{ .cuda = true, .slide = o.slide, .device = o.device, .segments = o.segments, .flashnext = std.mem.eql(u8, o.model_type, flashnext), .gemma4 = is_gemma4 };
 }
 
 const TopkFixture = struct {

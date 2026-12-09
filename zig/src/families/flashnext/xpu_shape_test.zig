@@ -45,7 +45,7 @@ test "the official Qwen4-35B-A3B FP8 config is admitted by the XPU geometry gate
     const s = try shape.parse(t.allocator, official);
     try t.expectEqual(@as(usize, 40), s.layers);
     try t.expectEqual(@as(u32, 2048), s.hidden);
-    try t.expect(s.fp8);
+    try t.expectEqual(shape.Format.fp8, s.format);
 }
 
 test "the Qwen4-35B-A3B Q4 group-32 config is admitted as qwen4_q4g32" {
@@ -55,7 +55,7 @@ test "the Qwen4-35B-A3B Q4 group-32 config is admitted as qwen4_q4g32" {
     defer t.allocator.free(mlx_q4g32);
     const s = try shape.parse(t.allocator, mlx_q4g32);
     try t.expectEqual(shape.qwen4_q4g32, s);
-    try t.expect(!s.fp8);
+    try t.expectEqual(shape.Format.mlx_q4, s.format);
     try t.expectEqual(@as(usize, 2048), s.hidden);
     const mlx_alt = try subFrom(t.allocator, mlx_q4g32, "\"quantization_config\":", "\"quantization\":");
     defer t.allocator.free(mlx_alt);
@@ -126,7 +126,7 @@ test "the quantization block's presence and arity are part of the gate" {
     // a config without quantization_config takes the qwen4_exp shape path
     const qwen4_exp = "{\"model_type\":\"qwen4_exp\",\"text_config\":{\"hidden_size\":2560,\"num_hidden_layers\":48}}";
     const s = try shape.parse(t.allocator, qwen4_exp);
-    try t.expect(!s.fp8);
+    try t.expectEqual(shape.Format.mlx_q4, s.format);
     // a qwen4_moe config without it is refused by the quantization error
     const no_quant = try sub(t.allocator, ",\"quantization_config\":{\"quant_method\":\"fp8\",\"weight_block_size\":[128,128]}", "");
     defer t.allocator.free(no_quant);
@@ -269,4 +269,32 @@ test "Qwen4 FP8 geometry: missing arithmetic and malformed scalar types are refu
             try o.put(a, "attention_bias", .{ .string = "false" });
         }
     }.f);
+}
+
+test "Qwen4 TFQ pack admission: sidecar configs without quantization_config admit fixed geometry and refuse null or present quantization keys" {
+    const Pack = @import("xpu_tfqpacks.zig").Pack;
+    const fp8_key = "\"quantization_config\":{\"quant_method\":\"fp8\",\"weight_block_size\":[128,128]},";
+    const sidecar_cfg = try sub(t.allocator, fp8_key, "");
+    defer t.allocator.free(sidecar_cfg);
+    const null_qcfg = try sub(t.allocator, fp8_key, "\"quantization_config\":null,");
+    defer t.allocator.free(null_qcfg);
+    const null_qalt = try sub(t.allocator, fp8_key, "\"quantization\":null,");
+    defer t.allocator.free(null_qalt);
+    const bad_hidden = try subFrom(t.allocator, sidecar_cfg, "\"hidden_size\":2048", "\"hidden_size\":2560");
+    defer t.allocator.free(bad_hidden);
+
+    for ([_]Pack{ .ultra, .pro, .balanced, .compact, .micro }) |pack| {
+        const s = try shape.parseWithSidecar(t.allocator, sidecar_cfg, pack);
+        try t.expectEqual(shape.Format.tfq, s.format);
+        try t.expectEqual(pack, s.pack);
+        try t.expectEqual(@as(usize, 40), s.layers);
+        try t.expectEqual(@as(u32, 2048), s.hidden);
+        try t.expectEqual(@as(u32, 256), s.experts);
+        try t.expectEqual(@as(u32, 8), s.topk);
+        try t.expectEqualStrings(pack.name(), s.name());
+        try t.expectError(quant_wrong, shape.parseWithSidecar(t.allocator, official, pack));
+        try t.expectError(quant_wrong, shape.parseWithSidecar(t.allocator, null_qcfg, pack));
+        try t.expectError(quant_wrong, shape.parseWithSidecar(t.allocator, null_qalt, pack));
+        try t.expectError(shape_wrong, shape.parseWithSidecar(t.allocator, bad_hidden, pack));
+    }
 }

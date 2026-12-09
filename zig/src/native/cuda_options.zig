@@ -4,11 +4,15 @@ const api = @import("engine_api");
 
 /// Sets what `o` asks of `F` in `opts`; false with `problem` set when F cannot take a flag given (--precision).
 pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8) bool {
+    const requested = if (comptime @hasDecl(F, "requestedLanes")) F.requestedLanes(o.lanes, o.lanes_fixed) catch |err| {
+        problem.* = F.explain(null, err) orelse @errorName(err);
+        return false;
+    } else o.lanes;
     if (@hasField(F.Options, "slide_forget")) opts.slide_forget = api.pocket_usage.enabled(o.slide, o.slide_forget);
     if (@hasField(F.Options, "mtp_drafts")) opts.mtp_drafts = o.mtp_drafts;
     if (@hasField(F.Options, "mtp_confidence")) opts.mtp_confidence = o.mtp_confidence;
     if (@hasField(F.Options, "mtp_drafts") and o.mtp_drafts == 0) opts.drafts = false;
-    if (@hasField(F.Options, "lanes")) opts.lanes = o.lanes;
+    if (@hasField(F.Options, "lanes")) opts.lanes = requested;
     if (@hasField(F.Options, "lanes_fixed")) opts.lanes_fixed = o.lanes_fixed;
     if (@hasField(F.Options, "one_stream")) opts.one_stream = o.lanes == 1;
     if (@hasField(F.Options, "rank")) {
@@ -67,6 +71,8 @@ pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8
     if (@hasField(F.Options, "loop_passes")) if (o.loop_passes) |t| {
         opts.loop_passes = t;
     };
+    if (@hasField(F.Options, "loop_cd_omega")) opts.loop_cd_omega = o.loop_cd_omega;
+    if (@hasField(F.Options, "loop_cd_ref_first")) opts.loop_cd_ref_first = o.loop_cd_ref_first;
     if (@hasField(F.Options, "learn_conversations")) opts.learn_conversations = o.learn_conversations;
     return true;
 }

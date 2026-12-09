@@ -2,7 +2,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const qwen27_build = @import("qwen27.zig");
-const drama3_build = @import("drama3_metal.zig");
 const core_checks = @import("core_checks.zig");
 const glm_checks = @import("glm_checks.zig");
 const flashnext_checks = @import("flashnext_checks.zig");
@@ -107,13 +106,12 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     });
     engines.addImport("living", mods.living);
     engines.addImport("kernel_sources", mods.sources);
+    engines.addImport("automatic_lanes", mods.engine.import_table.get("automatic_lanes").?);
     inline for ([_][]const u8{ "inkling2_metal", "inkling2_exl3_metal", "inkling2_metal_ref", "inkling2_glue_plan", "inkling2_loop_plan", "inkling2_tree_plan", "inkling2_small_ops_plan" }) |name|
         engines.addImport(name, mods.engine.import_table.get(name).?);
-    const drama3_lib = drama3_build.metallib(b, metal_std);
-    b.getInstallStep().dependOn(&b.addInstallFile(drama3_lib, "lib/drama3.metallib").step);
-    const drama3_embed = if (shaders) drama3_lib else no_shaders;
-    drama3_build.addNative(b, target, optimize, metal, engines, drama3_embed);
-    drama3_build.targets(b, target, optimize, metal, drama3_embed, test_step, no_compiler);
+    @import("speech_metal.zig").add(b, target, optimize, metal, engines, mods.lanes, metal_std, shaders, no_shaders, test_step, no_compiler);
+    const qwen3_asr_build = @import("qwen3_asr_metal.zig");
+    qwen3_asr_build.targets(b, target, optimize, metal, mods.sources, if (shaders) qwen3_asr_build.metallib(b, metal_std) else no_shaders, no_compiler);
 
     const programs = [_]struct { name: []const u8, path: []const u8, about: []const u8 }{
         .{ .name = "tf-metal-tests", .path = "zig/tests/gpu_tests.zig", .about = "GPU runtime tests" },
@@ -276,6 +274,7 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
         .{ .name = "tf-minimax-run", .path = "zig/tests/minimax_m3/run.zig", .about = "MiniMax-M3.1-Flash greedy tokens, every position's logits or a prompt's last logits, for the reference's check" },
         .{ .name = "tf-minimax-vision", .path = "zig/tests/minimax_m3/vision.zig", .about = "MiniMax-M3.1-Flash's image tower alone: an image's patches and text rows, for tools/vision_ref.py's check" },
         .{ .name = "tf-llama-run", .path = "zig/tests/llama/run.zig", .about = "Llama on Metal: greedy tokens, every position's logits or a prompt's last logits, for the reference's check" },
+        .{ .name = "tf-mistral-embed-run", .path = "zig/tests/mistral_contrastive/run.zig", .about = "Mistral-Multimodal-Embed-1B on Metal: qualify text, image and video embeddings against PyTorch HF oracle" },
         .{ .name = "tf-flint-run", .path = "zig/tests/flint/run.zig", .about = "Flint greedy tokens, every position's logits or a prompt's last logits, for the reference's check" },
         .{ .name = "tf-ricursive-run", .path = "zig/tests/ricursive/run.zig", .about = "Ripple on Metal: greedy tokens, every position's logits, a prompt's last logits or forced steps, for the reference's check" },
         .{ .name = "tf-qwen36-row-seam", .path = "zig/tests/qwen36_row_seam.zig", .about = "Model-free fixture: the row projection's bias sums stay fp32 at every width" },
@@ -304,6 +303,7 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
 
     @import("h3_metal.zig").targets(b, target, optimize, metal, sources, test_step);
     @import("kolibri_metal.zig").targets(b, target, optimize, metal, sources, test_step);
+    @import("dory.zig").metalParity(b, target, optimize, metal, engine);
     // The core row projection (chips without tensor units) on synthetic matrices; runs on any Mac's GPU
     const row_mod = b.createModule(.{ .root_source_file = b.path("zig/src/core/row_projection.zig"), .target = target, .optimize = optimize, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "kernel_sources", .module = sources } } });
     const row_check = b.addExecutable(.{ .name = "tf-row-check", .root_module = b.createModule(.{
@@ -419,6 +419,8 @@ pub fn metalTargets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: s
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = engine })).step);
     const round_depth = b.addRunArtifact(b.addTest(.{ .root_module = engine, .filters = &.{"round_depth"} }));
     b.step("test-nemotron-round-depth-host", "Priced head depth, nonlanding levels and fixed-depth controls without devices").dependOn(&round_depth.step);
+    const llama_tests = b.addRunArtifact(b.addTest(.{ .root_module = engine, .filters = &.{ "families.llama.", "core.rope_llama3." } }));
+    b.step("test-llama", "The Llama family's host tests: admission, Llama 3's rope, tied heads, MLX and int4 loading, no device").dependOn(&llama_tests.step);
     const lfm2_tests = b.addRunArtifact(b.addTest(.{ .root_module = engine, .filters = &.{"lfm2_moe"} }));
     b.step("test-lfm2", "The LFM2-MoE family's tests: config, draws, state and its shared rounds on this Mac's GPU").dependOn(&lfm2_tests.step);
     const lfm2_dspark = b.addRunArtifact(b.addTest(.{ .root_module = engine, .filters = &.{"lfm2 dspark:"} }));
@@ -452,6 +454,7 @@ pub fn metalEngineModules(b: *std.Build, target: std.Build.ResolvedTarget, optim
         metal.linkFramework("Metal", .{});
         metal.linkFramework("Foundation", .{});
         metal.linkFramework("IOSurface", .{}); // the Neural Engine's prompt share passes IOSurfaces
+        metal.linkFramework("Accelerate", .{});
         metal.linkSystemLibrary("objc", .{});
     }
     const lanes = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = target, .optimize = optimize, .link_libc = true });
@@ -468,12 +471,13 @@ pub fn metalEngineModules(b: *std.Build, target: std.Build.ResolvedTarget, optim
     const inkling2_small_ops_plan = b.createModule(.{ .root_source_file = b.path("zig/src/families/inkling2/metal/small_ops_plan.zig"), .target = target, .optimize = optimize });
     // Living Weights' family-neutral learner, which Nemotron's lessons and the server's view of them share
     const living = b.createModule(.{ .root_source_file = b.path("zig/src/living/living.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    const automatic_lanes = b.createModule(.{ .root_source_file = b.path("zig/src/native/automatic_lanes.zig"), .target = target, .optimize = optimize });
     const engine = b.createModule(.{
         .root_source_file = b.path("zig/src/tensorfold.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "kernel_sources", .module = sources }, .{ .name = "nemotron_draft_ids", .module = draft_ids }, .{ .name = "lanes", .module = lanes }, .{ .name = "fabric", .module = fabric }, .{ .name = "living", .module = living } },
+        .imports = &.{ .{ .name = "metal", .module = metal }, .{ .name = "kernel_sources", .module = sources }, .{ .name = "nemotron_draft_ids", .module = draft_ids }, .{ .name = "lanes", .module = lanes }, .{ .name = "fabric", .module = fabric }, .{ .name = "living", .module = living }, .{ .name = "automatic_lanes", .module = automatic_lanes } },
     });
     // the DeepSeek V4.1 Metal files shared with its package reach the EXL3 kernels as `@import("core").exl3_projection`
     engine.addImport("core", engine);
@@ -489,6 +493,7 @@ pub fn metalEngineModules(b: *std.Build, target: std.Build.ResolvedTarget, optim
     engine.addImport("inkling2_small_ops_plan", inkling2_small_ops_plan);
     engine.addImport("engram_hash_core", b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/engram_hash.zig"), .target = target, .optimize = optimize }));
     engine.addImport("config_number", b.createModule(.{ .root_source_file = b.path("zig/src/families/deepseek_v41/config_number.zig") }));
+    engine.addImport("exl3_quant", @import("exl3_quant.zig").engineModule(b, target, optimize, metal, sources, engine));
     @import("lfm3_metal.zig").addImports(b, engine); // the shared LFM3 admission's two imported names
     return .{ .metal = metal, .lanes = lanes, .fabric = fabric, .sources = sources, .engine = engine, .living = living, .qwen27 = qwen27_build.engineModules(b, target, metal, sources, engine) };
 }
@@ -506,9 +511,11 @@ pub fn distMetalServer(b: *std.Build, target: std.Build.ResolvedTarget, draft_id
     const engines = b.createModule(.{ .root_source_file = b.path("zig/src/native/metal.zig"), .target = target, .optimize = .fast, .link_libc = true, .imports = &.{ .{ .name = "metal", .module = m.metal }, .{ .name = "engine_api", .module = api }, .{ .name = "tensorfold", .module = m.engine } } });
     engines.addImport("living", m.living);
     engines.addImport("kernel_sources", m.sources);
+    engines.addImport("automatic_lanes", m.engine.import_table.get("automatic_lanes").?);
     inline for ([_][]const u8{ "inkling2_metal", "inkling2_exl3_metal", "inkling2_metal_ref", "inkling2_glue_plan", "inkling2_loop_plan", "inkling2_tree_plan", "inkling2_small_ops_plan" }) |name|
         engines.addImport(name, m.engine.import_table.get(name).?);
-    drama3_build.addNative(b, target, .fast, m.metal, engines, drama3_build.metallib(b, mlxMetalStd(b)));
+    const no_shaders = b.addWriteFiles().add("empty.metallib", "");
+    @import("speech_metal.zig").add(b, target, .fast, m.metal, engines, m.lanes, mlxMetalStd(b), true, no_shaders, null, null);
     engines.addImport("kimi_k3", kimiModule(b, target, .fast, m.metal, m.engine, m.lanes));
     engines.addImport("kimi_metallib", embedded(b, kimiMetallib(b, &flags), "kimi.metallib"));
     return metal_server.nativeServer(b, target, .fast, m.metal, m.engine, m.living, api, engines, build_options, null, null);

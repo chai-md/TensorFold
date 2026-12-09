@@ -2,6 +2,305 @@
 
 Each release's page on GitHub has its notes and measurements. See [the 1.0.0 release notes](docs/release-notes-1.0.0.md) for the native binary's supported models and migration details. For Desktop installers and changes awaiting a Desktop build, see the [Desktop changelog](app/CHANGELOG.md).
 
+## 1.4.1
+
+- DeepSeek-V4.1 CUDA: add release MXFP4 routed-expert kernels and router normalization epsilon guard for sm_121a under the kernel contract (@laudney, #3533).
+
+- Checkpoint loader: refuse partially overlapping payload ranges between TFQ5 tensors (words, scales, su/sv) and between TFQ4 dense records (words, scales) while still allowing exact shared copies (#6026). Thanks to @joshuaswarren.
+
+- Docs: link the published 155-question Living Weights panel harness in `docs/living-weights.md` (#7175, refs #1389). Thanks to @jimthedj65.
+
+- Server: after a reply with tool calls, the background warm pass probes the next turn as the first call's `role: "tool"` result so the cached prefix stops before the next role token and both tool and user follow-ups extend it (#7170, refs #2686). Thanks to @AunePVP.
+
+- DeepSeek-V4.1 on Metal: stepped prompts (`--decode-share` / `TF_DSV41_PREFILL_PIECES=1`) pass, preserve, and isolate image rows across pieces without splitting image spans (#7173, fixes #7164). Thanks to @sincera7.
+
+- Inkling 2 on CUDA: size DSpark attention partial buffers to reserved streams in reserve(streams) with monotonic OOM rollback and accurate stream_bytes accounting, cutting 131K single-stream load partials by 195 MiB (@shanedertrain, #7157, refs #7156).
+
+- Metal weight-only projections: decode stored FP16 weights as IEEE FP16 instead of falling through to NVFP4, preventing NaNs on Qwen4 EXL3 hyper-connection projections (#7151). Thanks to @aakaash9.
+
+- Server & Web UI: fix concurrent chat-retention deletes, model-advertised thinking-budget forwarding, paired benchmark draft-gain reporting, multi-choice sampling seed resolution, and Ollama tool-call/thinking replies (#6689). Thanks to @Droptops.
+
+- DeepSeek-V4.1 CUDA: add release FP8 and BF16 projection and activation-quantization kernels for sm_121a under the kernel contract (@laudney, #3532).
+
+
+
+- CPU: add native host-CPU serving engine (`zig build native-cpu`) for Qwen3.5-2B with full CPU kernel contract coverage (#2551, part of #2448). Thanks to @Whq02.
+
+- Caches: rollback and request reset no longer clear or copy cache capacity nothing reads (DeepSeek-V4.1 snapshot rollback backs up only pending ring rows; Flash Next and Nemotron CUDA leave unread KV capacity uncleared), so the cost scales with tokens used; outputs are unchanged (#4517).
+
+- Ripple-65B (`ricursive`) on CUDA: support structured output (`response_format`) and forced tool calls via GPU grammar masking (#5363, fixes #5252). Thanks to @jrb-ai.
+
+- DeepSeek-V4.1 drafting: add opt-in Hybrid Spark 32/64-row lossless copy-draft primitives, logistic/Beta-Binomial priors, priced Contains-rule tail grafting, and OpenAI prediction sentinels (@mimeding, #6996).
+
+- Inkling 2 Mini on CUDA SM120: stage BF16 K/V attention tiles directly in shared memory with unchanged tokens (#6375, fixes #6335). Thanks to @Maharajahu.
+
+- Server tests: decouple the Bytes test stub from Unix socket-pair helpers and skip Win64 C-varargs Opus tests so Windows server tests compile cleanly (@AbhikRao, #7150).
+
+- DeepSeek-V4.1 drafting: add opt-in `TF_DSV41_SAMPLED_CAL` (default off) with `SplitCal` to separate greedy (`T=0`) and sampled (`T>0`) acceptance calibration in DSpark without cross-regime contamination (#6995). Thanks to @mimeding.
+
+- HIP Flash Next: add routed ModelOpt NVFP4 experts for Qwen4-35B-A3B with verified wave32 kernel contracts (@AbrahamCete, #7145).
+
+- Qwen on Metal: a mixed stack's lane member takes all its prompt rows in one product, and with `TF_Q27_FIVE_BYTES=1` on chips with tensor units 5-bit matrices run from byte codes with every 16-row block in one dispatch; unset, or without tensor units, nothing changes, and outputs are bit-identical either way (#1897). Thanks to @grantoverton.
+
+- Nemotron on Metal: with the prompt cache enabled, idle reply passes keep resumable planned marks for a later turn; immediate requests go first, and a warm pass yields at its next chunk boundary (#3190, fixes #3108).
+
+- Server: `TENSORFOLD_HTTP_STRICT_INPUT_LIMITS=1` applies request budgets before expensive work: prompt and rendered-token size, output-token and stop controls, media count and size (including mixed requests), JSON structure size and queue depth; requests within the limits behave as before; off by default (#4522).
+
+- ERNIE 5.5 on CUDA: routed experts from TFQ v6 shards where a folder holds `moe_L{NN}.tffp6`, through `tfq6_moe.launchMoe` on the route each shard's flag names (A16 or A8-Hadamard), each rank on its half of them at two ranks; a folder without them serves as before (#6789, refs #4926). Thanks to @Bizuayeu.
+
+- Metal: ZONOS3 Mini text to speech, cloning, edits, steering and LACI on Metal, with 41 contracted kernels and 139 passing reference checks (#3732, refs #3615). Thanks to @BobClawblaw.
+
+- ZONOS3 Mini: add LACI duration targets (`duration_seconds` and `duration_adjust_rate`) with rate-bucket pace monitoring and automatic retakes to match requested clip lengths (#3885). Thanks to @BobClawblaw.
+
+- ZONOS3 Mini: resample non-44.1 kHz reference clips once directly to 16 kHz for the speaker encoder and forced aligner instead of double-resampling, leaving 44.1 kHz uploads byte-identical (#3884). Thanks to @BobClawblaw.
+
+- ZONOS3 Mini: update the local test page (`tools/zig/zonos3_test_page.html` / `.py`) with controls for every served feature, a speech-editing/alignment tab, and stale-span mismatch guards (#3883). Thanks to @BobClawblaw.
+
+- ZONOS3 Mini: serve the full-size `full_mr` decoder on request (`decoder`, `X-Decoder`, `GET /v1/audio/decoders`, `--decoders`) and convert codec attention caches to ring buffers, shrinking per-request decoder state from 1.24 GiB to 496 MiB (#3882). Thanks to @BobClawblaw.
+
+- ZONOS3 Mini: add reading-position steering span following (`control_span_follow: "reading"`) with monotone median tracking, LACI rollback support, and character-to-marker mapping (#3881). Thanks to @BobClawblaw.
+
+- ZONOS3 Mini: add speech editing (`POST /v1/audio/edit` and `/v1/audio/edit/align`) with the release's speech-edit adapter, host fp32 MECT-B2 speaker encoder, and CUDA FuseAlign forced aligner (#3880). Thanks to @BobClawblaw.
+
+- ZONOS3 Mini: add LACI heads (`--laci-heads`), short-text mode (`--short-text`), and extra phoneme, start, and pause text tokens (#3879). Thanks to @BobClawblaw.
+
+- ZONOS3 Mini: add steering controls (`--steer-bundle`, `GET /v1/audio/controls`, spans, steer-then-hold, controls guidance) and speaker-embedding voices (`speaker_mode: "embedding"`, `speaker_embedding`) (#3878). Thanks to @BobClawblaw.
+
+- ZONOS3 Mini: serve multiple concurrent speech requests (`--parallel 1` to `16`) advancing in-progress requests in one pass with admitted per-lane memory accounting (#3876). Thanks to @BobClawblaw.
+
+- HIP linear attention: fall back to grouped qkv+z projection when a/b are dense and keep RDNA3.5 8-bit CB=2 at m<=4 (@AbrahamCete, #7129).
+
+- HIP Flash Next: serve Qwen4 TFQ v6 sidecar MoE checkpoints and raw BF16 PLE tables on single-rank HIP (@AbrahamCete, #7146).
+
+- Lanes: decode shared rounds plain when a family timing table fails or is skipped across Flash Next Metal, Qwen 3.5 HIP, and Nemotron HIP (@jschmied, #7144).
+
+- HIP decode: specialize row counts and widen prefetch in tf_router_bf16 and tf_router_bf16_f16 (@AbrahamCete, #7128).
+
+- Qwen4 CUDA: size QSA workspaces and grids to live context, skip score/selection work in dense-only calls, and retain full-context admission bounds (#6732, refs #6557).
+- Qwen3.5-27B on Metal: added the dormant `fabric/stage` pipeline-ring stage binding (`qwen27_stage.zig`, `Model.loadStage`, stage-scoped layer loading and keeps) and `tf-qwen27-stage` tool (#2375, @jschmied).
+
+- CUDA: DeepSeek-V4.1 release weights are planned and staged at worlds 1, 2 and 4 from their stored FP8, BF16 and MXFP4 bytes, with 200,004 Engram rows verified per rank (#3531, refs #3527). Thanks to @laudney.
+
+- Added the fabric stage ring Lead (rank 0) driver and TF_STAGE_LAYOUT validation so rank 0 can drive a pipeline ring over TCP with authenticated handshakes and fault detection (#2785, @jschmied).
+
+- ERNIE 5.5 on CUDA: the release served at two ranks (`--tp 2`) on two GB10s, each rank on its half of the routed experts, rank 1 replaying rank 0's model calls, with the bundled DSpark draft and the release's conformance profile (#6679, refs #4926). Thanks to @Bizuayeu.
+
+- Server: add `POST /v1/responses/input_tokens` (and `/responses/input_tokens`) returning the exact prompt token count `POST /v1/responses` would prefill without generating, matching all Responses refusals and rejecting `--compact-at` and `--cortheon` turns by name (#3537).
+
+- HIP Flash Next: support HF model.language_model prefix, stored BF16 dense projections, and host-LUT FP8 PLE (@AbrahamCete, #7134).
+
+- Inkling 2 Mini CUDA: run DFlash2 drafts on single live streams and keep shared rounds direct (@jschmied, #7125).
+
+- Metal load budgets: share core load_budget, longest and stream ledger across Spark 2.5, Llama and Ripple, removing the ricursive-to-llama cross-family edge and rejecting overflowing GB limits (#7118, refs #6895). Thanks to @BlivionIaG.
+
+- Hexagon: add Gemma 4 E4B layer-0 RMS normalization check and host/DSP fixtures (@tgerighty, #7112).
+
+- CUDA: DeepSeek projection-form plans get format-specific 128- and 64-column expert splits, with the world-4 EXL3 fingerprints unchanged (#3530, refs #3527). Thanks to @laudney.
+
+- Metal: Nemotron, Gemma 4, GLM, GLM DSA, Flash Next, MiniMax-M3's drafters and Step-5's draft head refuse a token id at or past the embedding table before the lookup, and their loaders check the stored embedding's shape (#3045).
+
+- Inkling 2 EXL3 on Metal: r8 FP8 NAX rows take the r16 route and the lean K-split output projection is prefetched; on an M5 Ultra single-stream decode is about 2% faster with identical tokens (#5905). Thanks @grantoverton.
+
+- dory(metal): add native Metal backend for Dory 1.0 4B (BF16, EXL3, prefix cache) (#6173). Thanks to @grantoverton.
+
+- CUDA: `TF_DENSE_ROWS_COLS=1` (off by default) runs the dense-rows projections in column-batched variants, with the scaled partial tail guarded and five-SM nvcc 13.0.88 resource records; the default kernels and grids are unchanged (#5626). Thanks to @joshuaswarren.
+
+- ERNIE 5.5 on CUDA: the release's bundled DSpark draft under `--drafter`, its taps, layers and forward on the GPU and the lane core's drafter over it, drafted output equal to `"draft": false` greedy and sampled (#6655, refs #4926). Thanks to @Bizuayeu.
+
+- Server: include `X-Request-Id` on every native reply (and SSE head), echoing a single valid client `X-Request-Id` (1–128 printable ASCII chars, no spaces) and appending `request_id=` to server log lines while falling back to the server's cancel/fresh id otherwise (#3536).
+
+- Metal: Llama family support for Llama 3 scaled RoPE, tied heads, Mistral checkpoints without a sliding window, and MLX 4/8-bit bf16-table affine weights (#3551).
+
+- CLI: add `tensorfold mcp`, a stdio Model Context Protocol (2026-07-28 + 2025-11-25/06-18 handshake) server exposing `machine`, `models`, `info`, `pull`, `serve`, `stop`, and `status` tools for local checkpoints and managed `tensorfold serve` children (#3549).
+
+- Fixed `speech_zonos_tempo_http_test.zig` to initialize `zonos.State.config` after #3875 (#7132).
+
+- CUDA families: validate token ids against each family's embedding vocabulary size at admission and before staging/graph rounds across 11 CUDA families, refusing out-of-range ids before GPU lookup (#3044).
+
+- ZONOS3 Mini: add `condition_values`/`condition_buckets` (loudness, fmax, speaking rate) and `speaker_cfg_scale` speaker guidance on both reference-prefix and speaker-row paths (#3875). Thanks to @BobClawblaw.
+
+- Server: add `tensorfold serve --router` to serve multiple local models behind one address via on-demand `tensorfold serve` children, supporting `--router-config`, `--max-loaded`, `--idle-unload`, memory-floor admission, key-scoped auth, and byte-for-byte HTTP/SSE relay (#3540).
+
+- Flash Next on CUDA: `TF_FLASHNEXT_PDL=1` turns on programmatic dependent launch for the decode kernels whose weights are fixed before the wait (qmmf lanes, HC, attention, router), so a kernel prefetches its weights while the previous one drains; the routed NVFP4 experts, which read their weights from the plan, keep in-order waits; off by default (#4502).
+
+- ZONOS3 Mini: add optional `text_normalization` via Zyphra's `zyphra-textnorm` library (`TENSORFOLD_LIBZYPHRA_TEXTNORM`), supporting all 44 grammar language codes while leaving replies unchanged when unset or false (#3874). Thanks to @BobClawblaw.
+
+- Qwen3-ASR (Metal): add native Metal binding (`tf-qwen3-asr-metal`, `tf-qwen3-asr-metal-forced`) covering audio tower and Qwen3 LM on one queue with full Metal kernel contract and planted-control gates (#2254, part of #2105). Thanks to @jschmied.
+
+- CUDA: Baidu's Unlimited-OCR-2 is served on NVIDIA GPUs (sm_89 and up) from its BF16 release: page images through `serve --vision`, one stream, greedy, up to 131,072 tokens, with the Metal family's steps and cuBLASLt for the prompt's projections; its kernels are under the kernel contract, and `tf-cuda-test uocr-decode` checks a reply against the release's torch bf16 dumps with `tf-uocr-decode`'s tie gate (#2077). Thanks to @BobClawblaw.
+
+- speech: MP3, Opus, AAC and FLAC replies, and the sample rate on raw PCM (#3873). Thanks to @BobClawblaw.
+
+- Flash Next on XPU: admit and serve the pinned Qwen4-35B-A3B TFQ Micro 2.00 checkpoint on 1, 2, or 4 Intel Arc Pro B70 GPUs under `-Dxpu-qwen4-tfq-experimental=true` with all 40 sidecar SHA-256 digests validated by the shared checkpoint checker (#6479, closes #6427). Thanks to @supernovae.
+
+- Intel Arc Pro B70 (XPU): Qwen4 FP8 Gated DeltaNet prefill dispatches two value tiles per workgroup (`fn_gdn_rows_prefill`) with bit-exact state and output verified across TP=2 and TP=4 (#6433, closes #6395). Thanks to @supernovae.
+
+- Qwen4: add opt-in exact-order dense projections and fused BF16 greedy argmax head on Metal and CUDA, preserving baseline `.f16` fallback and bit-exact outputs (#6412).
+
+- Qwen3 on CUDA: a 1-row projection runs cuBLASLt's 1-row algorithm when 64 probe rows alone give the plan's bits, so Qwen3-ASR-0.6B decode goes from 86 to 141 tok/s on GB10 with tokens unchanged (#4734). Thanks @jschmied.
+
+- Flash Next on XPU: admit and serve the pinned Qwen4-35B-A3B TFQ Compact 2.50 checkpoint on 1, 2, or 4 Intel Arc Pro B70 GPUs under `-Dxpu-qwen4-tfq-experimental=true` with all 40 sidecar SHA-256 digests validated by the shared checkpoint checker (#6476, refs #6427). Thanks to @supernovae.
+
+- Tensor Parallel & Build: stream executable SHA-256 in Flash Next and Hy4-flash rank identity so >= 256 MiB release binaries start under `--tp` without `error.StreamTooLong`, and pre-configure the TP mailbox module in `-Dgpu=<gpu>` product builds so `-Dgpu=spark -Dnvcc=...` no longer panics with `option "nvcc" declared twice` (#7096, closes #7088). Thanks to @jetnet.
+
+- Benchmarks: validate agent comparison receipt rows against the exact per-request schedule from `request_schedule(settings)` so mismatched round, turn, conversation, or kind values fail with `invalid_request_identity` (#6827). Thanks to @AbhikRao.
+
+- DeepSeek-V4.1 serve: add a deterministic 40-seed streaming-vs-batch DSML tool-parsing fuzz and adversarial host test suite (#6997). Thanks to @mimeding.
+
+- Flash Next on XPU: admit and serve the pinned Qwen4-35B-A3B TFQ Balanced 3.00 checkpoint on 1, 2, or 4 Intel Arc Pro B70 GPUs under `-Dxpu-qwen4-tfq-experimental=true` with all 40 sidecar SHA-256 digests validated by the shared checkpoint checker (#6470, refs #6427). Thanks to @supernovae.
+
+- Qwen4 CUDA: recognize `qwen4_moe` alongside `qwen4_exp` in EXL3 checkpoint admission via `canonicalModelType` and raise its `config.json` read limit to 16 MiB to match the family loader (#7077, refs #6410). Thanks to @aakaash9.
+
+- Intel Arc Pro B70 (XPU): four B70s share ordered sparse-attention index selection across TP=4 ranks during long Qwen4 FP8 prefill, cutting 65K cold TTFT by 9.2% with byte-exact ordered indices (#6432, closes #6413). Thanks to @supernovae.
+
+- CUDA DFlash 2: `TF_Q35_DFLASH_CONTEXT_HOLD=1` (default off) uses an 8-row proposal pass for a hold while every stream in the frame is under 16,384 tokens, and the 16-row pass otherwise; accepted tokens are unchanged.
+
+- Flash Next on XPU: admit and serve the pinned Qwen4-35B-A3B TFQ Pro 4.00 checkpoint on 1, 2, or 4 Intel Arc Pro B70 GPUs under `-Dxpu-qwen4-tfq-experimental=true` with all 40 sidecar SHA-256 digests validated by the shared checkpoint checker (#6464, refs #6427). Thanks to @supernovae.
+
+- Server: `serve --responses-strict` (off by default) applies the Responses API's stricter tool selection, deferred-tool, reference and streaming rules; custom tools, opaque compaction items and background stream replay are accepted in either mode (#4440).
+
+- CUDA Volta (sm_70): add sm_70 builds, min_sm guards, kernel contracts, and Qwen3.5 Volta engine initialization; FP16 target arithmetic requires explicit `TF_CUDA_VOLTA_FP16=1` (default off), while existing targets retain their paths (#6268, closes #2701). Thanks to @RoscoeTT.
+
+- Flash Next CUDA: Qwen4-35B-A3B reads pictures and video on one GPU with `--vision`; callers without a video processor file keep their default video sizing (#6590, refs #6281). Thanks @ajensenwaud.
+
+- **Qwen4 CUDA**: fused k=256 hyper-connection down+activation and up+4-stream mix kernels for BF16 and MLX8 weights at native serving window sizes (+18.3% GB10 decode speedup with bit-exact parity; thanks @Droptops, #7070)
+
+- Inkling 2 Mini on Metal: refuse multi-segment passes containing a segment wider than a window (`Inkling2StagedSegments`) before any row is written, name the missing-stage invariant in `Scratch.staged`, and add host regression tests and M5 Ultra exactness receipt alongside the scratch-staged convolution taps (#4644, part of #5842). Thanks to @sethforprivacy.
+
+- ERNIE 5.5 on CUDA: `tensorfold-native serve` loads an `ernie5_5_moe` checkpoint at one rank, its DSA rows on the KV pool and its kept prompts in the prompt cache, with a built-in chat template matching the release's encoder and its tool calls read as DSML (#6648, refs #4926). Thanks to @Bizuayeu.
+
+- Server: `serve --workspace DIR --workspace-state DIR` (off by default) lets `POST /v1/completions` reuse a workspace's prompt tokens across revisions, each bound to its source file's bytes (#4425).
+
+- Intel Arc Pro B70 (XPU): serve Qwen4 TFQ Ultra 4.50 across one to four cards with calibrated TFQ6 packed experts and contract gates (#6454, refs #6427, #6488). Thanks to @supernovae.
+
+- GLM on CUDA: `TF_GLM_INDEX_SHARE=1` (default off) scores shared kept-prefix index pools once per run across a decode window's streams, cutting per-step time by 15.3%-22.2% at TP=4 on GB10 with identical tokens (#7060). Thanks to @Bizuayeu.
+
+- Server: `serve --media-jobs-dir DIR` (off by default) adds durable image jobs at `POST /v1/images/jobs`, with status, cancel and output routes; queued jobs survive a restart, and a job that was running is marked failed (#4424).
+
+- Core: planners for low-memory model placement and exact multi-disk expert striping are added with no caller yet, so serving does not change (#4423).
+
+- Qwen4 Metal: adds BF16 MoE serving (`qwen4_moe`/`qwen4_moe_text`), opt-in Metal 4 NAX and fused EXL3 MoE kernels (`moe_exl3_nax.metal`, `moe_exl3.metal`, behind `TF_METAL4=1`, default Metal 3 unchanged), `--vision` with 3D M-RoPE (`qwen4_vision.zig`), and presence/frequency penalty rows, contributed by @BobClawblaw (#7058).
+
+- CUDA server startup: skip registry default-spill for checkpoints claimed by `cuda_open.special` (such as Qwen4 TFQ/EXL3/EXLR8 packs) so `serve` starts cleanly without `--spill-gib 0` (#7053). Thanks to @Weschera.
+
+- Lanes: `Drafted.draft` skips prompt-row tap absorption on single-token (`max_tokens: 1`) replies instead of requesting unheld taps from `prefill_warm_last_row` backends (fixing HTTP 500 `Inkling2TapsNotHeld` on Inkling 2 Mini Metal EXL3 + DFlash2, #7057, closes #7050). Thanks to @mrv777.
+
+- Qwen4 prompt cache: yield background warm prefill passes between 16-token chunks when foreground work arrives, keeping completed rows (#7054). Thanks to @Weschera.
+
+- TFQ5 on CUDA: add multi-row decode kernel (`tf_tfq5_decode_rows`, rates 3..10 and mixed) making the exact shape-only split the default with bit-equal output (#7029). Thanks to @jschmied.
+
+- GLM-5.3-Flash on CUDA: shared rounds batch MTP drafts across streams while retaining each stream's sampling rule (#2856).
+
+- Flash Next CUDA: parameterize compiled shape so Qwen4-35B-A3B FP8 runs on the Flash Next CUDA lane path (#6737).
+
+- Flash Next on XPU: `XPU_CTRL_FAST=1` (default 0) runs the QSA top-512 select as a four-launch radix select (16 parts by 2,048 bins) past 512 complete blocks, and router top-k, MoE combine and MoE compact up to 16 rows on new control kernels. Host tests hold the select to the stock one bit for bit, ties, negatives, NaN and Inf included, and the `flashnext35_ctrlfast` contract compares it on the card with an independent host sort and a planted control; no device run of the contract or of serving is on record. Unset, no fast kernels load, no radix scratch is allocated and every launch is main's (#6770). Thanks to @tolewis.
+
+- Housekeeping: comments, docs and test names refer to pull requests by number or plain words instead of internal codes; no behaviour change (#5950).
+
+- EXL3 Metal Quantizer: add native Metal EXL3 quantizer kernels (FWHT, Viterbi, LDLQ), C-ABI library, `tensorfold exl3` CLI, and Python conversion tools (#7017). Thanks to @BobClawblaw.
+
+- GLM Metal: use MTLSharedEvent for paired expert transfers, eliminating CPU stalls between streams (#3293, fixes #3158). Thanks to @jcscocca.
+
+- Flash Next on XPU: an opt-in DFlash2 drafter for Qwen4-35B-A3B (`--drafter DIR`, or `XPU_DRAFTER` for the `xpu-flashnext` runner) drafts in place of the MTP head at TP 1, 2 or 4, and `XPU_DFLASH2_TAP_MODE` (`mixed` by default, or `mean`) picks the target rows it reads. Without a drafter nothing changes. The drafter's weights stay BF16, so it runs only with the FP8 target; with a 4-bit target it is refused by name (`DrafterNeedsFp8Target`), not rounded to 4 bits (#6796). Thanks to @tolewis.
+
+- flashnext cuda: the host files and the three shape-specialised kernels take one comptime Shape, the published checkpoint's constants and default dispatch unchanged, so a second Flash Next geometry is one more instantiation (#6727).
+
+- `tensorfold pull`: checkpoint and drafter changes publish atomically, cached snapshots are verified before they are published, and LiLiCorr checkpoints are refused before any download (#4422).
+
+- Benchmarks: the bench tools refuse a startup reply with no choices and a checkpoint that changes during a run, tolerate partial native traces, and report chunk gaps by nearest rank (#4421).
+
+- Metal: `Qwen4-35B-A3B` 16-table bare-text and 128-shard prefixed checkpoints now serve `--ple-on-ssd` on Flash Next with bounded staging, while refusing `--ssd-experts` and `--fsr-route-trace` at admission (#7036, fixes #7035).
+
+- Qwen3.8 on CUDA: `TF_Q35_GROUP_PROJ=1` also launches the NVFP4 gate and up projections of 17-128-row verification windows as one grouped kernel, each member keeping its own tiles, scales and K order; the switch is off by default and unset keeps separate launches.
+
+- Inkling 2 on CUDA: on SM120 GPUs, the two full BF16 prompt projections (2304 to 3072 and 3072 to 2304) at 2,048-row chunks use a 64x16-tile row-dot kernel with the staged kernel's rounding and summation order; other GPUs, shapes and decode keep their kernels, and its compiler usage records stay pending until an SM120 run of the fixed source (#6391).
+
+- HIP: optimize TFQ6 MoE wave32 kernels with BM4 2-block staging and `__launch_bounds__(256, 2)`, raising `tf_tfq6_moe_gu_a8` occupancy to 2 WGs/CU (`200 -> 178` VGPRs, `-44%` LDS, `-38.6%` instructions) with 0-bit exact parity across rates 3..12 (#7026). Thanks to @AbrahamCete.
+
+- Tests: synchronize `fx.opened` wait in `model_switch_states_http_test.zig` so the parked-engine switch refusal test no longer flakes under parallel CI load (#7041).
+
+- Qwen4: admit V2b TFQ packs' BF16 MTP hyper-connection mixers and gates so MTP drafting stays enabled on V2b checkpoints (#7018). Thanks to @dinadur.
+
+- Mistral-Multimodal-Embed-1B on Metal: adds the `mistral_contrastive` text, image, and video embedding towers with multimodal `text`, `image_url`, and `video_url` inputs on `/v1/embeddings` and `/api/embed`. (#5972)
+
+- CUDA: decode window attention (Qwen 3.5/3.8, Llama, MiniMax-M3, Spark 2.5, Step5 and LFM) merges and computes partials only over the chunks a row has keys in, with the same bytes (#3123).
+
+- Server: GLM tool calls stream to OpenAI-compatible clients as incremental `tool_calls` deltas (the header, then argument fragments) instead of one chunk when the call closes; streamed deltas concatenate to exactly the non-streaming response, and generated tokens are unchanged (#5470).
+
+- vulkan_tf (Inkling 2): a prompt past the initial 32,768-token KV ring grows the global ring one K/V pair at a time, so the peak is the new ring plus one old pair instead of the old and new rings together, and a growth that still cannot allocate answers with the context and memory it needed instead of a bare 500 (#5778). Loading refuses with VramShortfall, naming the device-local memory the weights, prefill scratch and KV need against the heap less a 1 GiB driver reserve (`VULKAN_TF_VRAM_RESERVE_MIB`), before the first GPU allocation, and a warm pack cache that cannot be placed is reported instead of re-packed (#5776). A numeric `reasoning_effort` renders as the template writes it (0.5, not 0.50), `chat_template_kwargs.reasoning_effort` is read, and a request-level `thinking_budget` (off by default; not enforced with `--dspark`) closes the thought as the template does (#5777).
+
+- Tests: a fixed-seed host fuzz for structured output with drafting on; drafted replies equal plain ones and stay valid under the grammar, schema or tool spec.
+
+- HIP Flash Next: admit Qwen4-35B-A3B `mlx-q4g64` checkpoints (#6303).
+
+- Qwen3.8-27B Metal: native EXL3 serving with Metal 4 NAX dense kernels, vision, DFlash2, and `tokenizer-compat` grammar fallback, contributed by @BobClawblaw (#7014).
+
+- Prompt cache: retain the already-read prefix state when an in-flight prompt is cancelled across 11 serving families so resumed requests skip redundant prefill (#4420).
+
+- Flash Next on CUDA: add opt-in LoopCD-Hidden (`--loop-cd-omega`, `--loop-cd-ref prev|first`) after the looped adapter's last pass, with kernel contract qualification and input validation; omega `0` preserves the existing adapter path (#6582). Thanks to @ronald337k.
+- Inkling 2 Mini on Metal: the DSpark drafter is a backend of the shared lane host, and a prompt fills in stepped chunks on a concurrent encoder so other streams decode between chunks (256 rows by default, up to 1,024 with `TF_INK2_PREFILL_1024=1`). On an M5-class GPU, `TF_INKLING2_UNIT_SUMS=1` takes prompt projections, sliding-layer prompt attention, routed experts and logits on the tensor units; it is off by default, keeping main's reduction and sliding-layer kernels unchanged (#4749). Thanks to @sethforprivacy.
+- Flash Next on CUDA: TFQ3 checkpoints whose non-MoE weights are MLX 8-bit group-32 keep them native on new group-32 affine8 decode, split and prompt kernels instead of unpacking to BF16. Weights round as `dequantRow8` does, code by code. Only a weight stored with group 32 takes the new path; group-64 weights are unchanged. The included GB10 receipt measured an earlier build, not this head, so device equality and timing at this head are not yet run (#6319).
+
+- Spark2.5 on Metal: share stacked projection matrices once per model instead of duplicating per layer, cutting Metal residency footprint with identical outputs (#3379). Thanks to @jschmied.
+
+- Vulkan: follow-ups to #5193 — with `TF_VULKAN_BF16_ADD_FIX=1` (default `0` keeps main's add) the bf16 vector add stays correctly rounded when a normal operand meets a subnormal on a device that flushes subnormals, the qmm probe reads binding widths from the shader sources with out-of-range bindings panicking, `pack_f32` masks the subnormal mantissa field, and the affine fixture stores bf16 through a clean-room path (#5579). Thanks to @joshuaswarren.
+- Qwen27 Metal: logprobs now serve — the first token's prompt-row logprob and each verify window's rows come from saved bf16 logits, with two seeded runs hashing identically (#6832). Thanks to @mikolaj92.
+
+- Qwen4 / Qwen3.5 Metal: add opt-in Neural Engine prompt-MLP column sharing (`TF_ANE_COLUMNS`, disabled by default with unchanged GPU default path) (#6435). Thanks to @joshuaswarren.
+
+- Automatic serving can admit up to 64 parallel streams when each backend's measured cache and drafter budgets allow, with complete fixed-lane and drafted-stream memory accounting (#4821).
+
+- Nemotron on CUDA: an opt-in LiLiCorr external drafter (`--drafter`) with stream-map ownership fixes, absorb chunk-cap guards, staged open ownership, one-stream admission refusal and host-scorer leak discipline; off unless a LiLiCorr checkpoint is given. Thanks @bikepresentball (#5102).
+- Caches: KV and state block copies stage through bounded chunks instead of a temporary as large as the whole block set, with the same bytes; a failed allocation mid-copy leaves the source intact, and a read that fails its checks is counted and named.
+
+- Gemma 4 on CUDA: `TF_GEMMA4_ARGMAX_GRAPH` is now on by default: greedy verify rounds take their argmax inside the target graph, with the same kernel over the same logits, so tokens are unchanged; `TF_GEMMA4_ARGMAX_GRAPH=0` restores the per-window launches (#4883).
+
+- Tests: update Flash Next strict environment switch count to 43 after #3075 and #5415 (#7020).
+- Kolibri 1.1 on CUDA: contexts to the checkpoint's `max_position_embeddings`, 262,144 tokens, with `--context` (never past the checkpoint's declared maximum); without `--context` the window is 32,768, where it was 16,384. Past `index_pool_size` (16,384 keys) an indexed layer selects in two stages as the reference does: block summaries per key owner, each indexer's pool of 1,024 blocks, then its top 2,048 keys inside them. From layer 30 a prompt chunk runs only the rows the last row's logits and the next kept state need (8,193 for the last row), which is every row those layers can reach. An `index_compression` that does not divide `index_pool_size` is refused by name before any load. Prompts up to 16,384 tokens keep the one-stage selection (#5920). Thanks to @jschmied.
+
+- Serve: `--allow-switch` adds `POST /v1/switch`, which swaps the served checkpoint behind a bounded drain, the backend's own non-loading admission plan (placement, effective window, weights and per-domain pool, shared with the cold path), and a close proven against the backend's per-domain ledger taken before the model loaded; a candidate whose plan or release evidence the backend cannot establish is refused before teardown, and a v1 switch keeps the server's family and effective text (#4816).
+
+- HIP: bind lane threads via `hipSetDevice`, log HIP error names, and stop caching failed device binds (#6972). Thanks to @AbrahamCete.
+
+- Tokenizer: add native SentencePiece Unigram (`spiece.model`) and UMT5 prompt normalization (Part of #6719) (#6973). Thanks to @devopsfortunato.
+
+- Inkling 2 Mini: NVFP4 expert decode unpacks codes by bit placement and packs BF16 pairs with one conversion; every output bit equals the previous decode, and a (#6085).
+
+- Hy4-flash on CUDA: the memory estimate sizes the NVFP4 build as it loads (45.98 GiB a rank at TP=2, was 74.80 GiB), so admission and the cache budget read the right weights (#5837).
+
+- Tokenizer: SentencePiece Unigram models load from `tokenizer.json` or `spiece.model` through an f64 Viterbi best path, `PrecompiledCharsmap`/NFKC normalizers, Metaspace and `<0xNN>` byte fallback, with UMT5 `basic_clean`/`whitespace_clean` prompt normalization alongside them (#6719).
+- HIP: add prefill non-finite kernel contract check and negative control (#6728, fixing #1821).
+
+- Flash Next on CUDA: `TF_FLASHNEXT_ROUTED_PLAN=1` removes the shared-only routed-plan item on one rank without changing expert selection, output bytes or the default path (#5415).
+
+- Metal native: unify family metadata and refusal gates in `metal_families` (#6983).
+
+- HIP: after the key proof, ROCm ranks send every byte on their command link in ChaCha20-Poly1305 records with one key per direction, so a host on the path can neither read nor change rank 0's commands; an unkeyed group on one host stays unsealed (#3075).
+
+- Rank links prove a shared key before protocol bytes; keyed HIP links seal later records and release them on startup failure (#3075).
+
+- XPU DFlash2: distribute vocabulary head columns across tensor-parallel ranks and gather their logits before unchanged proposal selection (#6386).
+- XPU DFlash2: distribute vocabulary head columns across tensor-parallel ranks and gather their logits before unchanged proposal selection (#6756, part of #6386).
+- Flash Next on HIP: `TF_FLASHNEXT_HIP_TAIL_GRAPH=1` captures the decode round's post-verify copies, greedy argmax and serial draft head forwards in graphs on one-rank, one-stream runs with graphs on; no kernel or arithmetic change, off by default (#4536).
+
+- Server: opt-in `--stall-seconds N` marks a stalled lane-host engine unhealthy (`/health` 503, new requests refused, `tensorfold:engine_stalls_total` metric) while a round scope exceeds N seconds, and `--stall-exit` exits with status 70 for service-manager restart (#3165, fixes #3112).
+
+- Kolibri 1.1: contexts to 32,768 with the two-stage indexer, and the prefill exit. Thanks @jschmied.
+
+- Qwen4 EXL3 (CUDA and Metal): support MCG (`0xCBAC1FED`) and 3inst codebooks alongside MUL1, mixed per-expert bit widths, inline BF16 PLE n-gram shards, and exact CUDA upload-slab sizing for `Mia-AiLab/Qwen4-35B-A3B-EXL3-*` 16GB/24GB checkpoints (#6966).
+
+- TensorFold Web: screen readers and keyboards get clearer navigation: focus follows the route, code-block Copy buttons are named and keep focus, engine facts are a table, settings groups have headings, and `docs/web.md` notes quieter installs with `UV_NO_PROGRESS=1` (#4719). Thanks @taylorarndt.
+
+- XPU kernel contract: register Arc Pro B60 (`bmg-g21`, `0xe211`, 20 Xe-cores) for gate 5 live checks, select the live card row by PCI device id, and report unregistered PCI ids as N/A instead of bmg-g31 failures (fixes #6874).
+- mlx_tf tokenizer: omit SentencePiece dummy prefix for bare Replace + null pre-tokenizer layouts (Ergo), match whitespace-run added tokens before BPE, and decode non-special space runs to ASCII spaces (fixes #6924, #6926).
+- GLM CUDA: refuse over-window and over-table requests cleanly at admission before lane dispatch (fixes #6792) (#6975). Thanks to @devopsfortunato.
+- GLM-5.3-Flash on CUDA: a request whose prompt, reply and verify window cannot fit the engine, or whose KV pages cannot fit its table, is refused at admission with the backend's words instead of raising `PromptTooLong` inside the prompt pass and tearing down a TP pair (#6792).
+- vulkan_tf: the loader reports the device memory it needs before allocating, an out-of-memory request gets a clear 503, the KV grows only as far as a request needs, and numeric and kwargs reasoning effort reach the prompt (#5776, #5777, #5778).
+
+- Inkling 2 Mini on Metal: the forward runs on a concurrent encoder, bit-identical; faster plain and drafted decode (#5435). Thanks to @sethforprivacy.
+
+- GLM-5.3-Flash on CUDA applies a request's positive finite float32 `repetition_penalty` to the full prompt, committed reply and each verification row's accepted ancestry before temperature and sampling. The field is request-only: omission and null use identity `1`, checkpoint sampling defaults never activate it, and engines without the new capability flag refuse an effective nonidentity factor (#3020).
+
 ## 1.4.0
 
 - Native Metal: share the prompt-cache room callback and host tests via core/cache_room.zig (#6960). Thanks to @BlivionIaG.
@@ -264,6 +563,7 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 - Inkling 2 on Metal: each visit's six input projections run as one launch and the three attention-role gates as one on one-row decode, 288 fewer launches per token with identical output (`TF_INKLING2_FEWER_LAUNCHES=0` restores the separate launches).
 
 - Qwen4 on Metal and CUDA: before a prefill window stages its PLE n-gram rows, the engine advises the OS of every row's mapped pages (`madvise(MADV_WILLNEED)`), so a table larger than the page cache can page in rows together instead of one fault at a time; rows and tokens are unchanged, and `TF_PLE_READAHEAD=0` turns it off for comparison (#6489).
+
 - ERNIE 5.5 on CUDA: MoE layers on the model and the decode round, the routed experts uploaded as stored, unsplit and on two virtual ranks with the same bytes; the MoE layer gate runs the family's forward. Nothing serves it yet (#6155, refs #4926). Thanks to @Bizuayeu.
 
 - ERNIE 5.5 on CUDA: the split on two real ranks, each running its half and gathering the other's fp32 partials over NCCL, byte-identical to one rank on the release cut to 8 layers; `tools/ernie5_5/ernie5_5_cut.py` cuts a release by layers. Nothing serves it yet (#6206, refs #4926). Thanks to @Bizuayeu.
@@ -273,10 +573,11 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 - ERNIE 5.5 on CUDA: verify windows of up to 8 rows in one call and a stream rolled back to its kept rows, the lane core's copied drafts equal to `"draft": false` greedy and sampled. Nothing serves it yet (#6643, refs #4926). Thanks to @Bizuayeu.
 
 - ERNIE 5.5 on CUDA: a stream's kept prompt prefix saved on the host and restored into a new stream, a resumed request equal to a fresh one greedy and sampled. Nothing serves it yet (#6647), refs #4926. Thanks to @Bizuayeu.
-
 - DeepSeek-V4.1: its 118 runtime settings (the `TF_DSV41_*` names and `TF_TP_KERNEL_IMAGE`) are declared in the shared environment validator, so a malformed value is refused by name at startup before any resource opens; valid values and existing modes are unchanged, and a blank value reads as unset like every other validated setting (#3557).
 
 - Qwen 3.8-27B on CUDA: the Looped Qwen3.8-27B adapter's kernels (workspace entry, cross-pass mixer, BF16 LoRA down and up, residual sum) with a host reference and kernel-contract cases; nothing calls them yet. Thanks @philip-pentatonic for #6676. (#6695, refs #5639)
+- Mistral-Multimodal-Embed-1B on Metal: adds the `mistral_contrastive` text, image, and video embedding towers with multimodal `text`, `image_url`, and `video_url` inputs on `/v1/embeddings` and `/api/embed`.
+
 - HIP: wave32 BF16 decode kernels for 1 row and for 2 to 4 rows on gfx1100, gfx1151 and gfx1201, checked byte for byte against the block kernel they replace across served decode shapes, with one planted control; above `UINT32_MAX / 32` columns the block kernel still runs (#6332). Thanks @AbrahamCete.
 
 - CUDA router rows: up to 16 decode rows take a slice logits kernel that keeps the whole K slice in 99 KiB of shared memory, and top-k takes a warp selector. Both return the old kernels' sums and picks, and the kernel contract now checks them against the block selector, NaN rows included. 32- and 64-row logits tiles, an EP top-k and fused decode forms are added for callers that ask for them (#6278). Thanks to @Morrowmake.
@@ -361,8 +662,6 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 - DeepSeek-V4.1 on Metal: the DSpark drafter ingests concurrently, undo uses a GPU blit, and the drafter's gate and plan run fused, including the 128-expert plan; drafted tokens equal plain (#4901, refs #4767). Thanks to @swbiggart.
 
 - DeepSeek-V4.1 on CUDA: combine the routed experts with the shared expert in one pass, preserving the FMA order and BF16 rounding while removing an intermediate FP32 buffer pass (#3827).
-
-- DeepSeek-V4.1 on CUDA: at TP>1, reply logprobs are normalized over the whole vocabulary head instead of one rank's share of it: scored requests keep the raw head columns before sampling or grammar masks, and rank 0 rebuilds the vocabulary order and normalizes in float64 (#2125, refs #1324).
 
 - Learned prompt states: regression tests for the per-identity `--learn-gib` accounting. A fresh identity saves under the cap beside another identity's directory twice the cap and leaves it; only with `--learn-reclaim-others` do other identities count, and a locked one is kept and named in the `OverCap` reason. Tests only: no accounting, stored bytes or replies change (#6442, refs #6193).
 
@@ -1946,7 +2245,6 @@ docs: allow explicit default-off opt-in lossy modes while keeping defaults bit-e
 
 - Qwen3.5/3.8 on CUDA: `TF_Q35_DFLASH_ABSORB_BATCH=1` (opt-in) absorbs a DFlash2 round's streams in one pass, reading the drafter's weights once a round; about 1-2% faster at 4 streams on GB10, tokens unchanged (#4648).
 
-
 ## 1.3.4
 
 - Lanes: #3728's lone-stream copy pricing applies only to a family that opts in and serves without a model drafter (Qwen3.5/3.8 on HIP with copies only), so copies-only decode on AMD Strix Halo keeps 1.3.3's speed, while streams with a model drafter price their drafts as before; tokens are unchanged.
@@ -2067,14 +2365,11 @@ docs: allow explicit default-off opt-in lossy modes while keeping defaults bit-e
 
 - Docs: the first gfx1201 receipt in the repository, Flash Next oQ2-MTP at `--tp 2` on two Radeon AI PRO R9700s against #2401's 1.2.3 numbers on the same card class, and `docs/recipes/flash-next-hip.md` as the home for Flash Next on HIP (#3608, refs #2401). Thanks to @timmyit.
 
-
 ## 1.3.3
 
 - Kernel contract: the HIP relu² stream tile is checked at 5, 6 and 8 bits in groups of 64 as well as 4, with gates 1 to 4, a planted control for each wider width, and gate-5 records on the four RDNA chips (#3163, part of #3061). Thanks to @gilby.
 
 - Qwen3.8-27B on Intel GPUs: decode and verify attention (`attn_decode`) runs on a (rows, heads, slices) grid, so the tree rows of one key slice run back to back; each work group's arithmetic is unchanged, so replies keep their tokens, and the XPU kernel contract holds `attn_decode` with `attn_merge` to the previous kernels' bytes, with a planted control for the launch order (#2595, refs #2543). Thanks to @SergiioB.
-
-
 
 - Docs: the optimization ledger adds rows 34 to 37 (FP8 KV prefill waits, Qwen normalization and head, text metadata uploads and greedy readback), each `failed` on one GB10 against the 3% served-speed bar with equal tokens, and the SM120 follow-up as inconclusive (#4054, fixes #3741). Thanks to @devopsfortunato.
 
@@ -2179,7 +2474,6 @@ docs: allow explicit default-off opt-in lossy modes while keeping defaults bit-e
 - Server: chat and legacy completions requests take `deadline_s` (seconds, more than 0 and at most 1,000,000; any other value is refused before the engine): at that time the server cancels the engine itself and the reply ends with `finish_reason: "deadline"`, keeping every token the engine gave and its usage; a reply the engine ended first, or a cancel that came first, keeps its own ending, and without the field nothing changes (#3438). Thanks to @jayleaton.
 
 - Tests: the CUDA kernel contract's NVFP4_NZ5 stress fill holds +5s among its 4s and 6s, its float64 reference reads code 0b1000 as 5, and a second planted control goes red at the sums gate, so that gate covers the +5 code; no kernel changes (#3543, refs #2894). Thanks to @Bizuayeu.
-
 
 - Qwen 3.5/3.6/3.8 on CUDA: a prompt chunk before the last that nothing reads (no last-layer tap, learning, MLP or pocket reader, prompt int8 path or image) stops its last layer after its keys, values and RoPE, skipping that layer's query projection, attention, output projection, MLP and head, with the same reply tokens; the final chunk is unchanged (#3060, fixes #2941). Thanks to @javierbits.
 

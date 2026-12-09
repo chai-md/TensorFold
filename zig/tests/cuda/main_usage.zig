@@ -3,6 +3,8 @@
 pub const usage =
     \\usage: tf-cuda-test <command>
     \\  qwen4                     synthetic native Qwen4: binary64 logits/tokens, state seams, lanes and copied drafts
+    \\  qwen4-exl3-contract       Verify the FP16 projection, FP32 expert combine and their CUDA launch records
+    \\  qwen4-exl3-logits MODEL DIR   Capture CUDA logits on fixed reference prefixes for the EXL3 fidelity comparison
     \\  inkling2-serving MODEL IDS_FILE  Mini CUDA host-reference, resume, admission and copy-rollback serving equivalence
     \\  qwen-draft-frames MODEL DRAFTER IDS OUT  native 27B DFlash frames: raw bytes equal across partitions, controls red
     \\  qwen-loop-mtp             Loop greedy parity (TF_LOOP9B_DIR, optional TF_LOOP9B_MTP)
@@ -117,8 +119,14 @@ pub const usage =
     \\  ernie5_5-inv-rope         ERNIE 5.5's inverse rope (the attention output's GPT-J pairs turned back): contract gates 1-4, controls red
     \\  ernie5_5-out-gate         ERNIE 5.5's output gate (z bf16(sigmoid(g)) as torch rounds it): contract gates 1-4, controls red
     \\  ernie5_5-long <ckpt> <tokens>  a release cut by layers through a long prompt: greedy draws on the stream's own rows, on shuffled pool pages whole and in chunks, and on two virtual ranks on pages, logits byte for byte
+    \\  ernie5_5-tfq6             TFQ v6 routed experts at ERNIE 5.5's widths through launchMoe with SiTU: one call, steps of 4 and of 1, and each half of the experts alone, byte for byte, at A16 and A8
     \\  ernie5_5-moe              ERNIE 5.5's router (two sigmoid scores, top k by score + bias, scaled weights): contract gates 1-4, controls red
+    \\  ernie5_5-dsp-tap          ERNIE 5.5's DSpark tap (a row's 4 mHC streams averaged in fp32, rounded once): contract gates 1-4, controls red
+    \\  ernie5_5-dsp-pick         ERNIE 5.5's DSpark pick (MultiMax(logits + bias), the lowest greatest index, its Markov row): contract gates 1-4, controls red
     \\  ernie5_5-window           ERNIE 5.5's verify windows: 1 to 8 rows in one call as fed a row at a time, a window rolled back and a stream saved and restored, byte for byte
+    \\  ernie5_5-taps             ERNIE 5.5's DSpark taps (layers' mHC streams averaged): logits untouched, the last layer's against the host, rows the same however fed
+    \\  ernie5_5-dspark [ckpt]    ERNIE 5.5's bundled DSpark draft (a fixture's, or ckpt's): drafts and head rows the same however fed, a record for float64
+    \\  ernie5_5-drafted          ERNIE 5.5's bundled DSpark through the lane core: drafted equals plain, greedy and sampled, alone and four together
     \\  ernie5_5-tp <ckpt> <rank> <world>  a release cut by layers: greedy and sampled draws, unsplit and on two virtual ranks (world 1) or the real split (world 2: NCCL_COMM_ID, TF_RANK_SECRET_FILE), logits byte for byte
     \\  projection-f32            FP32 projection outputs against FP64, rounding and row/reduction invariance
     \\  mxfp8                     MXFP8 strided projections against FP64 and row-count invariance
@@ -192,7 +200,7 @@ pub const usage =
     \\  pocket-contract           Nemotron's pocket kernels (learned neurons) through gates 1-4, controls red
     \\  flashnext-modelopt-contract  Flash Next NVFP4's BF16 dense and FP8 MTP-expert downs through gates 1-4
     \\  minimax-contract          MiniMax-M3.1-Flash's indexer and block-sparse attention through gates 1-4, controls red
-    \\  ricursive-contract        Ripple's glue, attention prep and attention (group 10) through gates 1-4, controls red
+    \\  ricursive-contract        Ripple's glue, attention prep, attention (group 10) and grammar mask through gates 1-4, controls red
     \\  ripple-forward            Ripple's forward rounds (streams, verify windows, mixes) == one-row steps, bit for bit (synthetic)
     \\  ripple-serve              Ripple's lane backend: shared rounds, copied drafts, kept states, logprob rows (synthetic)
     \\  ricursive-tp2-contract    Ripple's two-rank glue (ricursive_tp2.cu) through gates 1-4, controls red
@@ -200,6 +208,8 @@ pub const usage =
     \\  moss-contract [ONLY..]    MOSS-Image's own kernels, its decoder's unpack and its encoder's mixer, gates 1-4, controls red
     \\  idol-decoder-contract     Idol's decoders' stem, to_kv, head norms and attention through gates 1-4, controls red
     \\  idol-contract             Idol's denoiser glue and head-64 attention through gates 1-4, controls red
+    \\  uocr-contract             Unlimited-OCR-2's kernels (uocr.cu) through gates 1-4, controls red; prompt products at any cut
+    \\  uocr-decode MODEL PAGES BF16 F32 [--reply-reported] [--chunk ROWS,...]  Unlimited-OCR-2: tf-uocr-decode's reply checks, ties under gate.zig
     \\  glm-exl3 | glm-exl3-items  GLM's EXL3 routed experts, decode and prompt, against float64, and the item plan's decode against the plain decode, byte for byte (synthetic)
     \\  glm-kda-pad-split         TF_GLM_KDA_PAD's padding of the bf16 and split KDA stacks at TP=3 (synthetic)
     \\  glm-exl3-layer <ckpt> <layer> <rank> <world>  one checkpoint layer's EXL3 experts through the GLM loader, against float64
@@ -207,6 +217,7 @@ pub const usage =
     \\  glm-mm-fixed              Prompt K policies: FP64, every row alone/batched, offsets and guarded tails
     \\  glm-mm-bench              GLM's bf16 linears: b16.matmul against glm_mm, by rows (one GPU)
     \\  glm-index-check           GLM's indexer with glm_index against tf_glm_scores and tf_glm_select_rows, byte for byte (one GPU)
+    \\  glm-index-share-check     TF_GLM_INDEX_SHARE's runs: shared-prefix scores in one launch against each stream's own (one GPU)
     \\  glm-kv-host-slots         TF_GLM_KV_HOST's gather past its slots is refused as error.GlmKvHostSlots, then one within (one GPU)
     \\  glm-ref                   GLM projections (matmuls, router, attention, indexer, hc) against float64 (synthetic)
     \\  glm-ref-dsa               full GLM-5.3's projections at TP=3 shares on glm_mm, prompt and decode, against float64
@@ -221,6 +232,7 @@ pub const usage =
     \\  glm-paged-check <ckpt> <rank> <world> <idfile>  a paged stream (pages out of order, NaN first) against a whole-window twin
     \\  glm-graph-check <ckpt> <rank> <world>  TF_GLM_GRAPHS' lone and shared windows against eager twins; ranks meet
     \\    as the server's: NCCL_COMM_ID on every rank and one TF_RANK_SECRET_FILE key
+    \\  glm-mtp-shared-check <ckpt> [rank world idfile]  batched shared-round MTP against serial drafts and lengths (2..8 streams)
     \\  dory MODEL LOOPS N TEXT     Dory (NVFP4): N greedy tokens from TEXT, then verify windows of 2 to 16 rows bit-equal
     \\  dory-serve MODEL LOOPS TEXT N   Dory served: eager == graphs, copy drafts == plain, 2/4/8 streams == solo
     \\  dory-states MODEL LOOPS TEXT N  Dory kept prompt states at 8k and 32k resumed into wiped caches == fresh

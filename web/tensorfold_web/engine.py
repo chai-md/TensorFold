@@ -16,6 +16,7 @@ import time
 from collections import deque
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 import psutil
@@ -31,7 +32,9 @@ from .engine_metrics import (
     METRICS,
     Health,
     _num,
+    apply_models_body,
     kv_fill,
+    mark_unauthorized,
     parse_health,
     parse_load,
     parse_metrics,
@@ -458,20 +461,15 @@ class Engine:
                         h.model = ld["model"]
                         h.model_ids = h.model_ids or [ld["model"]]
                 elif r.status_code == 401:
-                    h.status = "unauthorized"           # the server answers; TensorFold Web's key does not open it
-                    h.error = "the engine refuses the API key TensorFold Web holds" if key else \
-                        "the engine requires an API key TensorFold Web does not have"
-        if h.ok and not h.model and h.status != "unauthorized":
-            with contextlib.suppress(Exception):      # an engine without /v1/load: /v1/models, a miss keeps None
-                r = self._client.get(base + "/v1/models", headers=hdrs)
+                    mark_unauthorized(h, key)
+        if h.ok and h.status != "unauthorized":
+            url = f"{base}/v1/models/{quote(h.model, safe='')}" if h.load is not None and h.model else base + "/v1/models"
+            with contextlib.suppress(Exception):
+                r = self._client.get(url, headers=hdrs)
                 if r.status_code == 200:
-                    ids = [m.get("id") for m in r.json().get("data", []) if m.get("id")]
-                    h.model_ids = ids
-                    h.model = ids[0] if ids else None
-                elif r.status_code == 401:
-                    h.status = "unauthorized"           # the server answers; TensorFold Web's key does not open it
-                    h.error = "the engine refuses the API key TensorFold Web holds" if key else \
-                        "the engine requires an API key TensorFold Web does not have"
+                    apply_models_body(h, r.json())
+                elif r.status_code == 401 and not h.model:
+                    mark_unauthorized(h, key)
         if bare and h.status != "unauthorized" and key:
             with contextlib.suppress(Exception):      # a bare /health behind a key: the figures live on /metrics
                 r = self._client.get(base + "/metrics", headers=hdrs)

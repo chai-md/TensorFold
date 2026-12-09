@@ -9,6 +9,7 @@ const wts = @import("weights.zig");
 const ks = @import("kernels.zig");
 const vision = @import("vision.zig");
 const preprocess = @import("preprocess.zig");
+const pages = preprocess.With(picture);
 const prompt_mod = @import("prompt.zig");
 const decoder_mod = @import("decoder.zig");
 const generate = @import("generate.zig");
@@ -83,12 +84,12 @@ pub const Model = struct {
     /// One page's views as f32-widened bf16 (global first): gundam tiles when they fit `max_tokens`, else base.
     pub fn prepare(m: *Model, a: std.mem.Allocator, bytes: []const u8, max_tokens: u32) !Prepared {
         if (max_tokens < basePageTokens()) return error.ImageTooSmall;
-        var page = try preprocess.decode(m.io, a, bytes);
+        var page = try pages.decode(m.io, a, bytes);
         defer page.deinit(a);
-        var v = try preprocess.views(a, page.rgb, page.width, page.height, true);
+        var v = try pages.views(a, page.rgb, page.width, page.height, true);
         if (v.tokens() > max_tokens) {
             v.deinit(a);
-            v = try preprocess.views(a, page.rgb, page.width, page.height, false);
+            v = try pages.views(a, page.rgb, page.width, page.height, false);
         }
         defer v.deinit(a);
         const pixels = try a.alloc(f32, v.global.len + v.tiles.len);
@@ -269,13 +270,13 @@ test "uocr: a request cancelled before image encoding stops before the tower" {
 
 test "uocr: a request cancelled between encoding and the prefill keeps the model unclaimed" {
     const a = std.testing.allocator;
-    var probe: Probe = .{ .cancel_after = 1 };
+    var probe: Probe = .{ .cancel_after = 2 };
     var ids = [_]u32{ cfg.image_token, 10, 11 };
     var s = try fakeStream(a, &probe, &ids);
     defer s.deinit(a);
     var m = fakeModel(a);
     try std.testing.expectError(error.Cancelled, Model.prefillFn(&m, &s));
-    try std.testing.expectEqual(@as(usize, 2), probe.at); // checks before and after the (empty) encode
+    try std.testing.expectEqual(@as(usize, 3), probe.at); // the first check, then before and after the (empty) encode
     try std.testing.expect(m.stream == null and m.prompt == null);
 }
 

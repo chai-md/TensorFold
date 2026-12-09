@@ -19,6 +19,8 @@ fn imageOf(name: []const u8) ?rig_.Image {
     if (std.mem.eql(u8, name, "contract_gate_controls")) return .gate;
     if (std.mem.eql(u8, name, "contract_controls")) return .controls;
     if (std.mem.eql(u8, name, "flashnext_fp8")) return .flashnext_fp8;
+    if (std.mem.eql(u8, name, "flashnext_ultra")) return .flashnext_ultra;
+    if (std.mem.eql(u8, name, "tfq6")) return .tfq6;
     if (std.mem.eql(u8, name, "inkling2_attention")) return .inkling2;
     if (std.mem.eql(u8, name, "contract_inkling2_upstream")) return .inkling2_upstream;
     if (std.mem.eql(u8, name, "contract_inkling2_controls")) return .inkling2_controls;
@@ -41,6 +43,32 @@ fn argsOf(image: rig_.Image, symbol: []const u8) u32 {
         .{ "tf_ctl_ink2_attn_kblock", 14 },
         .{ "probe_log", 3 },
         .{ "probe_rsqrt", 3 },
+        .{ "tfq6_unpack_tile", 7 },
+        .{ "tfq6_a8_prepare", 5 },
+        .{ "tfq6_a8_project", 15 },
+        .{ "tfq6_slot_prepare", 9 },
+        .{ "tfq6_slot_project", 11 },
+        .{ "tfq6_routed_sum", 8 },
+        .{ "tfq6_add_shared", 3 },
+        .{ "fn_hc_writeback_only", 4 },
+        .{ "fn_rmsnorm_rows", 6 },
+        .{ "fn_ple_conv", 8 },
+        .{ "fn_qsa_scores", 6 },
+        .{ "fn_qsa_select", 6 },
+        .{ "fn_hc_writeback_norm", 7 },
+        .{ "fn_ple_gate", 8 },
+        .{ "fn_gdn_front", 11 },
+        .{ "fn_gdn_rows", 10 },
+        .{ "fn_gdn_norm", 7 },
+        .{ "fn_attn_prep", 15 },
+        .{ "fn_qsa_pool", 7 },
+        .{ "fn_attn_sparse", 12 },
+        .{ "fn_attn_merge", 7 },
+        .{ "fn_attn_gate", 5 },
+        .{ "fn_route_topk", 3 },
+        .{ "fn_ultra_dense", 6 },
+        .{ "fn_ultra_hc_down", 5 },
+        .{ "fn_ultra_hc_upmix", 4 },
         .{ "add_rmsnorm", 14 },
         .{ "add_rmsnorm_dec", 14 },
         .{ "gated_norm", 12 },
@@ -71,7 +99,7 @@ fn argsOf(image: rig_.Image, symbol: []const u8) u32 {
         .{ "fn_moe_up_dpas", 11 },
         .{ "fn_moe_down_1", 7 },
         .{ "fn_moe_down_dpas", 7 },
-        .{ "fn_qsa_select", 6 },
+        .{ "fn_gdn_rows_prefill", 10 },
         .{ "fn_split_columns", 3 },
         .{ "fn_moe_combine_pair", 8 },
     };
@@ -82,8 +110,11 @@ fn argsOf(image: rig_.Image, symbol: []const u8) u32 {
 /// Gate 5 on this card: the device's limits against its row, each loaded kernel against its record, each control red.
 pub fn live(a: std.mem.Allocator, dev: *rig_.Dev) !usize {
     var n: usize = 0;
-    const t = limits.xe[0];
     const p = dev.ctx.gpu.props;
+    const t = limits.selectLiveXe(p.deviceId) orelse {
+        std.debug.print("N/A  limits live 0x{x}: unregistered PCI id (known: bmg-g31 0xe223, bmg-g21 0xe211)\n", .{p.deviceId});
+        return 0;
+    };
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
     const device = limits.Device{

@@ -11,6 +11,8 @@ fn Blob(comptime import_name: []const u8) type {
 
 /// False in host-only builds (no nvcc, no prebuilt fatbins); every image is then empty.
 pub const available = options.with_kernels;
+/// Whether Flash Next's lane backend serves the qwen4_moe shape set (-Dflashnext-qwen4-moe).
+pub const flashnext_qwen4_moe = options.flashnext_qwen4_moe;
 /// The one SM (10 * major + minor) every image is built for (-Dgpu), or null for a build that holds several.
 pub const built_sm: ?u32 = options.built_sm;
 /// The embedded images' declared SASS capabilities; empty means unknown for a custom prebuilt bundle.
@@ -22,11 +24,11 @@ pub fn supports(capability: u32) ?bool {
     return covers(target_sms, capability);
 }
 
-/// Whether SASS for one of `sms` runs on a `capability` GPU: the same SM or, below sm_90, a lower minor of its major.
+/// Whether SASS for `sms` runs on `capability`: exact match (including sm_70), or on 8.x a lower minor of its major.
 pub fn covers(sms: []const u32, capability: u32) bool {
     for (sms) |sm| {
         if (sm == capability) return true;
-        if (sm < 90 and sm / 10 == capability / 10 and sm % 10 <= capability % 10) return true;
+        if (sm >= 80 and sm < 90 and sm / 10 == capability / 10 and sm % 10 <= capability % 10) return true;
     }
     return false;
 }
@@ -39,7 +41,9 @@ pub const qwen4_gdn: []const u8 = if (available) &Blob("fatbin_qwen4_gdn").bytes
 pub const qwen4_projection: []const u8 = if (available) &Blob("fatbin_qwen4_projection").bytes else &.{};
 pub const gdn: []const u8 = if (available) &Blob("fatbin_gdn").bytes else &.{};
 pub const flashnext_gdn: []const u8 = if (available) &Blob("fatbin_flashnext_gdn").bytes else &.{};
+pub const flashnext_gdn_qwen4: []const u8 = if (available) &Blob("fatbin_flashnext_gdn_qwen4").bytes else &.{};
 pub const flashnext_batch: []const u8 = if (available) &Blob("fatbin_flashnext_batch").bytes else &.{};
+pub const flashnext_batch_qwen4: []const u8 = if (available) &Blob("fatbin_flashnext_batch_qwen4").bytes else &.{};
 pub const flashnext_mtp: []const u8 = if (available) &Blob("fatbin_flashnext_mtp").bytes else &.{};
 pub const probe: []const u8 = if (available) &Blob("fatbin_probe").bytes else &.{};
 pub const qmm_group: []const u8 = if (available) &Blob("fatbin_qmm_group").bytes else &.{};
@@ -56,6 +60,7 @@ pub const experts_prefill: []const u8 = if (available) &Blob("fatbin_experts_pre
 pub const experts_pack: []const u8 = if (available) &Blob("fatbin_experts_pack").bytes else &.{};
 pub const experts_rows: []const u8 = if (available) &Blob("fatbin_experts_rows").bytes else &.{};
 pub const prefill_attention: []const u8 = if (available) &Blob("fatbin_prefill_attention").bytes else &.{};
+pub const prefill_attention_volta: []const u8 = if (available) &Blob("fatbin_prefill_attention_volta").bytes else &.{};
 pub const lfm2: []const u8 = if (available) &Blob("fatbin_lfm2").bytes else &.{};
 pub const lfm2_moe: []const u8 = if (available) &Blob("fatbin_lfm2_moe").bytes else &.{};
 pub const dots_mocr: []const u8 = if (available) &Blob("fatbin_dots_mocr").bytes else &.{};
@@ -67,10 +72,12 @@ pub const moss_image_decoder: []const u8 = if (available) &Blob("fatbin_moss_ima
 pub const moss_image_encoder: []const u8 = if (available) &Blob("fatbin_moss_image_encoder").bytes else &.{};
 pub const ricursive_tp2_draft: []const u8 = if (available) &Blob("fatbin_ricursive_tp2_draft").bytes else &.{};
 pub const ricursive_tp2: []const u8 = if (available) &Blob("fatbin_ricursive_tp2").bytes else &.{};
+pub const uocr: []const u8 = if (available) &Blob("fatbin_uocr").bytes else &.{};
 pub const scan_rows: []const u8 = if (available) &Blob("fatbin_scan_rows").bytes else &.{};
 pub const nemotron_ops: []const u8 = if (available) &Blob("fatbin_nemotron_ops").bytes else &.{};
 pub const lane_gemv: []const u8 = if (available) &Blob("fatbin_lane_gemv").bytes else &.{};
 pub const affine4_pack: []const u8 = if (available) &Blob("fatbin_affine4_pack").bytes else &.{};
+pub const qmm_volta: []const u8 = if (available) &Blob("fatbin_qmm_volta").bytes else &.{};
 pub const affine8: []const u8 = if (available) &Blob("fatbin_affine8").bytes else &.{};
 pub const affine_prefill: []const u8 = if (available) &Blob("fatbin_affine_prefill").bytes else &.{};
 pub const fp8_experts: []const u8 = if (available) &Blob("fatbin_fp8_experts").bytes else &.{};
@@ -103,6 +110,7 @@ pub const prompt16: []const u8 = if (available) &Blob("fatbin_prompt16").bytes e
 pub const tree_attention: []const u8 = if (available) &Blob("fatbin_tree_attention").bytes else &.{};
 pub const sparse_index: []const u8 = if (available) &Blob("fatbin_sparse_index").bytes else &.{};
 pub const sparse_rows: []const u8 = if (available) &Blob("fatbin_sparse_rows").bytes else &.{};
+pub const sparse_pool: []const u8 = if (available) &Blob("fatbin_sparse_pool").bytes else &.{};
 pub const topk_rows: []const u8 = if (available) &Blob("fatbin_topk_rows").bytes else &.{};
 pub const block_attention: []const u8 = if (available) &Blob("fatbin_block_attention").bytes else &.{};
 pub const sparse_attention: []const u8 = if (available) &Blob("fatbin_sparse_attention").bytes else &.{};
@@ -140,6 +148,7 @@ pub const ernie5_5_mhc: []const u8 = if (available) &Blob("fatbin_ernie5_5_mhc")
 pub const ernie5_5_hca: []const u8 = if (available) &Blob("fatbin_ernie5_5_hca").bytes else &.{};
 pub const ernie5_5_hca_attn: []const u8 = if (available) &Blob("fatbin_ernie5_5_hca_attn").bytes else &.{};
 pub const ernie5_5_moe: []const u8 = if (available) &Blob("fatbin_ernie5_5_moe").bytes else &.{};
+pub const ernie5_5_dspark: []const u8 = if (available) &Blob("fatbin_ernie5_5_dspark").bytes else &.{};
 pub const inkling2_rows: []const u8 = if (available) &Blob("fatbin_inkling2_rows").bytes else &.{};
 pub const inkling2_dspark: []const u8 = if (available) &Blob("fatbin_inkling2_dspark").bytes else &.{};
 pub const inkling2_dflash2: []const u8 = if (available) &Blob("fatbin_inkling2_dflash2").bytes else &.{};
@@ -149,6 +158,7 @@ pub const ricursive: []const u8 = if (available) &Blob("fatbin_ricursive").bytes
 pub const ricursive_prep: []const u8 = if (available) &Blob("fatbin_ricursive_prep").bytes else &.{};
 pub const inkling2_experts: []const u8 = if (available) &Blob("fatbin_inkling2_experts").bytes else &.{};
 pub const inkling2_modelopt: []const u8 = if (available) &Blob("fatbin_inkling2_modelopt").bytes else &.{};
+pub const inkling2_modelopt_check: []const u8 = if (available) &Blob("fatbin_inkling2_modelopt_check").bytes else &.{};
 pub const inkling2_loop_math: []const u8 = if (available) &Blob("fatbin_inkling2_loop_math").bytes else &.{};
 pub const inkling2_vision: []const u8 = if (available) &Blob("fatbin_inkling2_vision").bytes else &.{};
 pub const glm_quant: []const u8 = if (available) &Blob("fatbin_glm_quant").bytes else &.{};
@@ -195,6 +205,7 @@ pub const l2pf: []const u8 = if (available) &Blob("fatbin_l2pf").bytes else &.{}
 pub const l2pace: []const u8 = if (available) &Blob("fatbin_l2pace").bytes else &.{};
 pub const route_rows: []const u8 = if (available) &Blob("fatbin_route_rows").bytes else &.{};
 pub const flashnext_hc: []const u8 = if (available) &Blob("fatbin_flashnext_hc").bytes else &.{};
+pub const flashnext_hc_qwen4: []const u8 = if (available) &Blob("fatbin_flashnext_hc_qwen4").bytes else &.{};
 pub const flashnext_attn: []const u8 = if (available) &Blob("fatbin_flashnext_attn").bytes else &.{};
 pub const hy4_hc: []const u8 = if (available) &Blob("fatbin_hy4_hc").bytes else &.{};
 pub const hy4_ihc_fused: []const u8 = if (available) &Blob("fatbin_hy4_ihc_fused").bytes else &.{};
@@ -259,3 +270,10 @@ pub const train_attn: []const u8 = if (available) &Blob("fatbin_train_attn").byt
 pub const flashnext_train: []const u8 = if (available) &Blob("fatbin_flashnext_train").bytes else &.{};
 pub const attn_train: []const u8 = if (available) &Blob("fatbin_attn_train").bytes else &.{};
 pub const qwen27_train: []const u8 = if (available) &Blob("fatbin_qwen27_train").bytes else &.{};
+
+test "covers restricts minor fallback to sm_8x and keeps sm_70 exact-match only" {
+    try std.testing.expect(covers(&.{70}, 70));
+    try std.testing.expect(!covers(&.{70}, 75));
+    try std.testing.expect(!covers(&.{70}, 80));
+    try std.testing.expect(covers(&.{80}, 86));
+}

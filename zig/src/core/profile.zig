@@ -38,6 +38,7 @@ pub const Switch = enum {
     TF_GLM_KV_SPLIT,
     TF_GLM_PROMPT_TAIL,
     TF_GLM_GRAPHS,
+    TF_GLM_INDEX_SHARE,
     TF_GLM_HOST_CACHE,
     TF_GLM_PAIR_EXPERTS,
     TF_GLM_VISION_HOST,
@@ -46,6 +47,7 @@ pub const Switch = enum {
     TF_GLM_PROMPT_STEPS,
     TF_GLM_SHARED,
     TENSORFOLD_PROMPT_CACHE_KEEP_OTHERS,
+    TENSORFOLD_HTTP_STRICT_INPUT_LIMITS,
     TENSORFOLD_KOLIBRI_KV_PAGES,
     TENSORFOLD_DORY_KV_PAGES,
     GEMMA_DRAFT_BF16,
@@ -56,6 +58,7 @@ pub const Switch = enum {
     TENSORFOLD_LFM2_KV_PAGES,
     TENSORFOLD_LFM3_KV_PAGES,
     TF_NEMOTRON_METAL_KV_PAGES,
+    TF_QWEN35_CPU_WINDOWS,
     TF_QWEN27_METAL_KV_PAGES,
     TF_QWEN35_METAL_KV_PAGES,
     TF_Q27_MTP_GPU_PICK,
@@ -166,13 +169,14 @@ const flash: []const []const u8 = &.{"qwen4_exp"};
 /// GLM-5.3-Flash and full GLM-5.3 on the one GLM CUDA engine.
 const glm: []const []const u8 = &.{ "glm5_next", "glm_moe_dsa" };
 /// The CUDA families whose host prompt cache the generic CUDA host builds (cuda_keep_others_test.zig checks the list).
-pub const cuda_cache: []const []const u8 = &.{ "nemotron_h", "nemotron_h_omni", "nemo_speechlm", "glm5_next", "glm_moe_dsa", "minimax_m3_vl", "qwen3_5", "qwen3_5_moe", "sensenova_loop", "qwen4_exp", "kolibri1", "gemma4", "gemma4_unified", "spark2_5", "dory", "lfm2_moe", "muse_spark", "hy_v4_flash", "ricursive", "inkling2_loop", "lfm3" };
+pub const cuda_cache: []const []const u8 = &.{ "nemotron_h", "nemotron_h_omni", "nemo_speechlm", "glm5_next", "glm_moe_dsa", "minimax_m3_vl", "qwen3_5", "qwen3_5_moe", "sensenova_loop", "qwen4_exp", "kolibri1", "gemma4", "gemma4_unified", "spark2_5", "dory", "lfm2_moe", "muse_spark", "hy_v4_flash", "ricursive", "inkling2_loop", "lfm3", "ernie5_5_moe" };
 
 pub const entries = [_]Entry{
     .{ .id = .TF_CUDA_POOL_AFTER_WARMUP, .families = &.{"qwen3_5"}, .class = .experimental, .syntax = .one, .report_values = &.{"1"}, .effect = "Size an idle device KV pool after Qwen DFlash2 warm-up", .evidence = "Default off; host sizing checks; device capacity and token checks required" },
     .{ .id = .TF_CACHE_EVICT, .families = cuda_cache, .backend = "multiple", .scopes = &.{ .{ .backend = "cuda", .families = cuda_cache }, .{ .backend = "metal", .families = &.{ "nemotron_h", "qwen3_5", "qwen3_5_moe", "qwen4_exp", "glm5_next", "glm_moe_dsa", "minimax_m3_vl", "gemma4", "gemma4_unified", "spark2_5", "llama", "lfm2_moe", "lfm3", "lfm3_vl", "step5_vl", "kimi_k3", "kimi_k31" } }, .{ .backend = "xpu", .families = &.{ "nemotron_h", "lfm3", "qwen3_5", "gemma4" } } }, .class = .experimental, .syntax = .present, .report_values = &.{"decayed_resume"}, .effect = "Opt into bounded resume credit for RAM snapshot eviction", .evidence = "#3241; synthetic host rows gate; default main unchanged" },
+    .{ .id = .TENSORFOLD_HTTP_STRICT_INPUT_LIMITS, .families = &.{"native-server"}, .backend = "native-server", .class = .experimental, .syntax = .one, .report_values = &.{"1"}, .effect = "Opt into pre-resource HTTP input limits", .evidence = "#4522; host regression; default off" },
     .{ .id = .TF_QWEN_REQUEST_STARTS, .families = qwen, .class = .arithmetic, .syntax = .one, .effect = "Opt into CUDA message-start prompt cuts", .evidence = "#1334; default-off; GB10 six-turn: resumed equals fresh, one reply differs from unset" },
-    .{ .id = .TF_QWEN_PDL, .families = qwen, .backend = "cuda", .class = .identical, .syntax = .one, .report_values = &.{ "0", "1" }, .effect = "Programmatic dependent launches on Qwen3.8's qmmf lanes and glue: unset, on for sm_12x alone; 0 off, 1 on from sm_90", .evidence = "REV26; SASS gate and byte-identical contract cells; #4706: GB10 tokens unchanged" },
+    .{ .id = .TF_QWEN_PDL, .families = qwen, .backend = "cuda", .class = .identical, .syntax = .one, .report_values = &.{ "0", "1" }, .effect = "Programmatic dependent launches on Qwen3.8's qmmf lanes and glue: unset, on for sm_12x alone; 0 off, 1 on from sm_90", .evidence = "SASS gate and byte-identical contract cells; #4706: GB10 tokens unchanged" },
     .{ .id = .TF_QWEN_DECODE_W2, .families = qwen, .backend = "cuda", .class = .identical, .syntax = .one, .report_values = &.{"1"}, .effect = "Decode windows of 6-10 rows over a long whole fp8 cache take a warp-per-tile attention kernel", .evidence = "#5309; default off; kernel contract cells byte-equal to tf_q35_attn_rows8; RTX 5090 tokens unchanged" },
     .{ .id = .TF_QWEN_MERGE_WIDE, .families = qwen, .backend = "cuda", .class = .identical, .syntax = .one, .report_values = &.{"1"}, .effect = "Decode attention merges give each head value its own thread instead of 8 values to a lane of one warp", .evidence = "#6161; default off; kernel contract cells byte-equal to tf_q35_attn_merge; RTX 5090 tokens unchanged" },
     .{ .id = .TF_QWEN_MLP_SEG, .families = qwen, .backend = "cuda", .class = .identical, .syntax = .one, .report_values = &.{"1"}, .effect = "Decode windows of at most 16 rows run the dense MLP gate and up projections as one segmented launch off GB10", .evidence = "#6153; default off; each member keeps its split's bits; RTX 5090 tokens unchanged" },
@@ -203,9 +207,10 @@ pub const entries = [_]Entry{
     .{ .id = .TF_GLM_KV_SPLIT, .families = glm, .class = .identical, .report_values = &.{ "1", "on" }, .effect = "Each stream's KV pages from one rank's owner class, in two regions; a class holds a window, so fewer streams may fit", .evidence = "#2415" },
     .{ .id = .TF_GLM_PROMPT_TAIL, .families = glm, .class = .identical, .syntax = .one, .effect = "Keep a raw prompt's state at its last chunk start, from the chat states' budget", .evidence = "#2226" },
     .{ .id = .TF_GLM_GRAPHS, .families = glm, .class = .identical, .syntax = .one, .effect = "Replay verify windows as CUDA graphs on each rank", .evidence = "#1490" },
+    .{ .id = .TF_GLM_INDEX_SHARE, .families = glm, .class = .identical, .syntax = .one, .effect = "Score a decode window's index pools shared by streams over one kept prefix once a run", .evidence = "Default off; glm-index-share-check byte-equal to each stream's own scores; set on every rank" },
     .{ .id = .TF_GLM_HOST_CACHE, .families = glm, .class = .identical, .syntax = .one, .effect = "Keep kept prompt states in pinned host memory instead of on the device", .evidence = "#2370" },
     .{ .id = .TF_GLM_VISION_HOST, .families = &.{"glm5_next"}, .class = .identical, .syntax = .one, .effect = "Keep the vision tower's weights in pinned host memory, staged a unit at a time", .evidence = "#2370" },
-    .{ .id = .TF_GLM_PAIR_EXPERTS, .families = &.{"glm5_next"}, .class = .identical, .syntax = .one, .effect = "Route two paired CUDA prompt chunks through 128-pair NVFP4 expert items", .evidence = "REV25 E1; default-off; host gates; device A/B required" },
+    .{ .id = .TF_GLM_PAIR_EXPERTS, .families = &.{"glm5_next"}, .class = .identical, .syntax = .one, .effect = "Route two paired CUDA prompt chunks through 128-pair NVFP4 expert items", .evidence = "paired-expert prompt path; default-off; host gates; device A/B required" },
     .{ .id = .TF_GLM_VISION_FUSED, .families = &.{"glm5_next"}, .class = .arithmetic, .syntax = .one, .effect = "Run the vision tower's attention as vit's full-attention kernel; its sums run in another order than cuBLASLt's", .evidence = "#3614" },
     .{ .id = .TF_GLM_PDL, .families = glm, .class = .identical, .report_values = &.{"0"}, .effect = "Exact 0 turns off the forward's dependent launches", .evidence = "#2370" },
     .{ .id = .TF_GLM_PROMPT_STEPS, .families = glm, .class = .identical, .report_values = &.{"0"}, .effect = "Exact 0 runs rank 0's prompt passes whole, not in chunks", .evidence = "#2370" },
@@ -222,6 +227,7 @@ pub const entries = [_]Entry{
     .{ .id = .TENSORFOLD_LFM2_KV_PAGES, .families = &.{"lfm2_moe"}, .class = .identical, .report_values = &.{"0"}, .effect = "Attention caches lease pool pages by default; 0 keeps fixed pages a stream", .evidence = "#1503" },
     .{ .id = .TENSORFOLD_LFM3_KV_PAGES, .families = &.{"lfm3"}, .class = .identical, .report_values = &.{"0"}, .effect = "Full-attention caches lease pool pages by default; 0 keeps fixed pages a stream", .evidence = "#1508" },
     .{ .id = .TF_NEMOTRON_METAL_KV_PAGES, .families = &.{"nemotron_h"}, .backend = "metal", .class = .identical, .syntax = .one, .effect = "Only exact 1 puts keys and values in the core pool's pages; unset, whole caches made at open", .evidence = "#1537" },
+    .{ .id = .TF_QWEN35_CPU_WINDOWS, .families = &.{"qwen3_5"}, .backend = "cpu", .class = .identical, .syntax = .one, .effect = "Only exact 1 admits verify windows of up to 16 rows once the CPU engine's exactness check passes", .evidence = "#2551" },
     .{ .id = .TF_QWEN27_METAL_KV_PAGES, .families = &.{"qwen3_5"}, .backend = "metal", .class = .arithmetic, .syntax = .one, .effect = "Only exact 1 puts the 27B's keys and values in core-pool pages; refused on Macs with tensor units", .evidence = "#2370; class until a main-against-branch token-hash run on a Mac without tensor units" },
     .{ .id = .TF_QWEN35_METAL_KV_PAGES, .families = qwen, .backend = "metal", .class = .arithmetic, .syntax = .one, .effect = "Only exact 1 puts the streams' keys and values in core-pool pages; unset, whole caches at load", .evidence = "#2370; class until a main-against-branch token-hash run" },
     .{ .id = .TF_Q27_MTP_GPU_PICK, .families = &.{"qwen3_5"}, .backend = "metal", .class = .arithmetic, .syntax = .one, .effect = "Only exact 1 fuses the 27B MTP absorb into one command buffer and picks drafts on the GPU", .evidence = "class until a draft-on against draft-off token-hash run on a Mac without tensor units" },

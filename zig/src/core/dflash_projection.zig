@@ -19,6 +19,12 @@ pub const Exlr8Weight = if (@hasDecl(core, "exlr8") and @hasDecl(core, "exlr8_pr
     bf16: core.sensenova_loop.linear_gpu.Bf16Matrix,
     rows: Exlr8Rows,
 } else void;
+pub const Exl3Bf16Mat = struct { weight: mtl.Buffer, offset: usize = 0, n: u32, k: u32 };
+pub const Exl3NaxRepack = if (@hasDecl(core, "exl3_nax")) struct { kind: core.exl3_nax.FastKind, buf: mtl.Buffer, offset: usize } else void;
+pub const Exl3Entry = if (@hasDecl(core, "exl3_projection")) struct { mat: core.exl3_projection.Matrix, nax: ?Exl3NaxRepack = null } else void;
+pub const Exl3Mat = if (@hasDecl(core, "exl3_projection")) union(enum) { exl3: Exl3Entry, bf16: Exl3Bf16Mat } else void;
+pub const Exl3Run = if (@hasDecl(core, "exl3_projection")) struct { mat: Exl3Mat, first: u32 } else void;
+pub const Exl3Linear = if (@hasDecl(core, "exl3_projection")) struct { runs: []const Exl3Run, n: u32, k: u32 } else void;
 
 /// A device matrix; `runs` non-empty means fused members of different widths. `gn`: the checkpoint's rows (0 = `n`).
 pub const Linear = struct {
@@ -35,8 +41,10 @@ pub const Linear = struct {
     gn: usize = 0,
     sn: ?SnLinear = null,
     exlr8: ?Exlr8Weight = null,
+    exl3: ?Exl3Linear = null,
     plain: bool = false, // 4-bit g64 words left in lane_projection.weight_layout for qk, not reordered for tf_lane_reg
     reg_copy: ?Ref = null, // the same words in reg_layout beside them, which only the A/B tools make
+    bytes: bool = false, // widened low-bit codes, one byte each; pairs retain the existing lane metadata
 };
 /// One product inside a mixed fused matrix, writing output columns [first, first + linear.n).
 pub const Run = struct { linear: Linear, first: u32 };
@@ -100,6 +108,11 @@ fn splitFor(parts: []const Triple, k: usize) !Split {
 }
 
 pub fn prepare(device: mtl.Device, allocator: std.mem.Allocator, owned: *std.ArrayList(mtl.Buffer), parts: []const Triple, tile: u32) !Linear {
+    return prepareWithBytes(device, allocator, owned, parts, tile, false);
+}
+
+/// The same validated packing, with an explicitly permitted byte-code representation.
+pub fn prepareWithBytes(device: mtl.Device, allocator: std.mem.Allocator, owned: *std.ArrayList(mtl.Buffer), parts: []const Triple, tile: u32, allow_bytes: bool) !Linear {
     if (tile != 32 or parts.len == 0) return error.BadProjectionShape;
     const bits = parts[0].bits;
     const group = parts[0].group;
@@ -118,6 +131,10 @@ pub fn prepare(device: mtl.Device, allocator: std.mem.Allocator, owned: *std.Arr
         if (p.weight.rank != 2 or p.weight.dtype != .u32 or p.weight.shape[1] * 32 != k * bits or rows % 4 != 0) return error.BadProjectionShape;
         if (p.scales.dtype != .bf16 or p.biases.dtype != .bf16 or p.scales.rank != 2 or p.biases.rank != 2 or p.scales.shape[0] != rows or p.biases.shape[0] != rows or p.scales.shape[1] != k / group or p.biases.shape[1] != k / group) return error.BadAffineMetadata;
         n = try std.math.add(usize, n, rows);
+    }
+    if (allow_bytes) {
+        if (bits != 5 or group != 64 or n % 32 != 0 or !device.tensorUnits()) return error.BadProjectionByteFormat;
+        return prepareBytes(device, allocator, owned, parts, k, tile);
     }
     if (!device.tensorUnits() or n % tile != 0) return prepareRows(device, allocator, owned, parts, n, k, tile, slices, gn);
     slices = laneSplit(bits, group, key);
@@ -257,7 +274,7 @@ fn prepareRows(device: mtl.Device, allocator: std.mem.Allocator, owned: *std.Arr
 }
 
 /// Widths other than 4/64 on tensor units: lane_projection.weight_layout byte copies; 8-bit g64 then takes reg order.
-fn prepareLanes(device: mtl.Device, allocator: std.mem.Allocator, owned: *std.ArrayList(mtl.Buffer), parts: []const Triple, n: usize, k: usize, tile: u32, slices: u32, gn: usize) !Linear {
+pub fn prepareLanes(device: mtl.Device, allocator: std.mem.Allocator, owned: *std.ArrayList(mtl.Buffer), parts: []const Triple, n: usize, k: usize, tile: u32, slices: u32, gn: usize) !Linear {
     const options = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
     const layout = lane.Layout{ .n = n, .k = k, .format = .{ .bits = parts[0].bits, .group = parts[0].group }, .sk = slices };
     try layout.validate();
@@ -274,6 +291,70 @@ fn prepareLanes(device: mtl.Device, allocator: std.mem.Allocator, owned: *std.Ar
 
 /// One member as stored: words [rows][k*bits/32], scales and biases [rows][k/group].
 pub const Member = struct { words: []const u32, scales: []const u16, biases: []const u16, rows: usize };
+
+/// A member's codes one byte each, [rows][k], from the low-bit-first stream.
+pub fn widenCodes(p: Member, k: usize, bits: usize, out: []u8) void {
+    const row_words = k * bits / 32;
+    const mask: u32 = (@as(u32, 1) << @intCast(bits)) - 1;
+    for (0..p.rows) |r| {
+        const src = p.words[r * row_words ..][0..row_words];
+        for (0..k) |i| {
+            const at = i * bits;
+            const shift: u5 = @intCast(at % 32);
+            var code: u32 = src[at / 32] >> shift;
+            if (@as(usize, shift) + bits > 32) code |= src[at / 32 + 1] << @intCast(32 - @as(u32, shift));
+            out[r * k + i] = @intCast(code & mask);
+        }
+    }
+}
+
+test "widenCodes reads the 5-bit stream across word edges" {
+    const k = 64;
+    var w5: [k * 5 / 32]u32 = @splat(0);
+    for (0..k) |i| {
+        const c: u32 = @intCast((i * 7) % 32);
+        const at = i * 5;
+        w5[at / 32] |= c << @intCast(at % 32);
+        if (at % 32 > 27) w5[at / 32 + 1] |= c >> @intCast(32 - at % 32);
+    }
+    var out: [k]u8 = undefined;
+    widenCodes(.{ .words = &w5, .scales = &.{0}, .biases = &.{0}, .rows = 1 }, k, 5, &out);
+    try std.testing.expectEqual(@as(u8, 0), out[0]);
+    try std.testing.expectEqual(@as(u8, 7), out[1]);
+    try std.testing.expectEqual(@as(u8, 14), out[2]);
+    try std.testing.expectEqual(@as(u8, 21), out[3]);
+    try std.testing.expectEqual(@as(u8, 28), out[4]);
+    try std.testing.expectEqual(@as(u8, 3), out[5]); // bits 25..29
+    try std.testing.expectEqual(@as(u8, 10), out[6]); // bits 30..34: across a word edge
+    try std.testing.expectEqual(@as(u8, 17), out[7]);
+}
+
+/// `parts` as byte codes [n][k] and lane metadata [k/group][n][scale, bias]: a `bytes` matrix.
+pub fn prepareBytes(device: mtl.Device, allocator: std.mem.Allocator, owned: *std.ArrayList(mtl.Buffer), parts: []const Triple, k: usize, tile: u32) !Linear {
+    var n: usize = 0;
+    for (parts) |p| n += p.weight.shape[0];
+    const options = mtl.ResourceOptions.shared | mtl.ResourceOptions.untracked;
+    const group = parts[0].group;
+    const ng = k / group;
+    const w = try own(device, allocator, owned, n * k, options);
+    const sb = try own(device, allocator, owned, ng * n * 4, options);
+    const codes = w.slice(u8, n * k);
+    const meta = sb.slice(u16, ng * n * 2);
+    var base: usize = 0;
+    for (parts) |p| {
+        const rows = p.weight.shape[0];
+        widenCodes(.{ .words = p.weight.host(u32), .scales = p.scales.host(u16), .biases = p.biases.host(u16), .rows = rows }, k, p.bits, codes[base * k ..][0 .. rows * k]);
+        const scales = p.scales.host(u16);
+        const biases = p.biases.host(u16);
+        for (0..rows) |r| for (0..ng) |g| {
+            meta[(g * n + base + r) * 2] = scales[r * ng + g];
+            meta[(g * n + base + r) * 2 + 1] = biases[r * ng + g];
+        };
+        base += rows;
+    }
+    const key = try splitFor(parts, k);
+    return .{ .words = .{ .buffer = w }, .pairs = .{ .buffer = sb }, .n = @intCast(n), .k = @intCast(k), .tile = tile, .slices = key.slices, .bits = parts[0].bits, .group = @intCast(group), .gn = splitRows(parts), .bytes = true };
+}
 
 /// Copies a member's rows into lane_projection.weight_layout rows [base, base + rows), bytes unchanged.
 pub fn packTiles(p: Member, base: usize, n: usize, k: usize, bits: usize, group: usize, out_w: []u32, out_sb: []u16) void {

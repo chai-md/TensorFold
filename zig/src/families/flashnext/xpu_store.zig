@@ -6,6 +6,7 @@ const norms = @import("cuda_norms.zig");
 const kbin = @import("xpu_flashnext_kernels");
 
 pub const geometry = @import("xpu_shape.zig");
+const ctrl_fast = @import("xpu_ctrl_fast.zig");
 
 pub const layers_n: usize = geometry.flash_next.layers;
 pub const linear_n: usize = geometry.flash_next.linear();
@@ -79,15 +80,16 @@ pub const TpShape = struct {
     }
 
     pub fn forModel(model: geometry.Shape, tp: usize) !TpShape {
-        if (model.fp8 and tp == 1) return error.Qwen4Fp8RequiresTp2Or4;
+        if (model.format == .fp8 and tp == 1) return error.Qwen4Fp8RequiresTp2Or4;
         if (tp != 1 and tp != 2 and tp != 4) return error.InvalidTpDegree;
-        const nk = 16 / tp;
-        const nv = model.v_heads / tp;
+        const attention_tp = if (model.format == .tfq) 1 else tp;
+        const nk = 16 / attention_tp;
+        const nv = model.v_heads / attention_tp;
         const gdn_conv = 2 * nk * 128 + nv * 128;
         const gdn_vdim = nv * 128;
         const gdn_pw = gdn_conv + gdn_vdim + 2 * nv;
-        const nq = model.q_heads / tp;
-        const nkv: usize = if (tp == 1) 2 else 1;
+        const nq = model.q_heads / attention_tp;
+        const nkv: usize = if (attention_tp == 1) 2 else 1;
         const attn_pw = nq * 512 + 2 * nkv * 256 + 640;
         const attn_odim = nq * 256;
         return .{
@@ -117,8 +119,12 @@ pub const TpShape = struct {
         return experts + embedding_and_head;
     }
 
+    pub fn reducesAttention(self: TpShape) bool {
+        return self.tp > 1 and self.model.format != .tfq;
+    }
+
     pub fn pairedPartials(self: TpShape) bool {
-        return self.model.fp8 and self.tp == 2;
+        return self.model.format == .fp8 and self.tp == 2;
     }
 
     pub fn draftSlice(self: TpShape, rk: usize, total: usize) struct { lo: usize, len: usize } {
@@ -151,6 +157,7 @@ pub const Kernels = struct {
     shift_window: ze.H,
     gdn_front: ze.H,
     gdn_rows: ze.H,
+    gdn_rows_prefill: ?ze.H,
     gdn_norm: ze.H,
     gdn_step_1_exact: ze.H,
     gdn_step_mr_exact: ze.H,
@@ -185,16 +192,23 @@ pub const Dev = struct {
     g: ze.Gpu,
     list: ze.H,
     k: Kernels,
+    kf_ctrl: ?ctrl_fast.Kernels = null, // XPU_CTRL_FAST=1 only; null runs main's control kernels
+    tfq: ?@import("xpu_tfq.zig").Kernels = null,
     staging: []u8 = &.{},
     staging_used: usize = 0,
     snap_staging: []u8 = &.{},
     snap_staging_used: usize = 0,
     allocated: usize = 0,
 
-    pub fn initFromGpu(g: ze.Gpu, model: geometry.Shape) !Dev {
+    pub fn initFromGpu(g: ze.Gpu, model: geometry.Shape, want_ctrl_fast: bool) !Dev {
         var d: Dev = .{ .model = model, .g = g, .list = null, .k = undefined };
         d.list = try d.g.immediate(0, 0);
-        const m = try d.g.module(if (model.fp8) &kbin.flashnext_fp8 else if (model.layers == 40) &kbin.flashnext35 else &kbin.flashnext);
+        const image: []const u8 = switch (model.format) {
+            .mlx_q4 => if (model.layers == 40) &kbin.flashnext35 else &kbin.flashnext,
+            .fp8 => &kbin.flashnext_fp8,
+            .tfq => if (@hasDecl(kbin, "flashnext_ultra")) &kbin.flashnext_ultra else return error.Qwen4TfqPrototypeDisabled,
+        };
+        const m = try d.g.module(image);
         const mg = try d.g.module(if (model.layers == 40) &kbin.flashnext35_gdnexact else &kbin.flashnext_gdnexact);
         const gdn_wg: u32 = if (model.layers == 40) 512 else 768;
         d.k = .{
@@ -219,6 +233,7 @@ pub const Dev = struct {
             .shift_window = try d.loadK(m, "fn_shift_window", 256),
             .gdn_front = try d.loadK(m, "fn_gdn_front", 256),
             .gdn_rows = try d.loadK(m, "fn_gdn_rows", 16),
+            .gdn_rows_prefill = if (model.format == .fp8) try d.loadK(m, "fn_gdn_rows_prefill", 16) else null,
             .gdn_norm = try d.loadK(m, "fn_gdn_norm", 128),
             .gdn_step_1_exact = try d.loadK(mg, "fn_gdn_step_1_exact", gdn_wg),
             .gdn_step_mr_exact = try d.loadK(mg, "fn_gdn_step_mr_exact", gdn_wg),
@@ -226,7 +241,7 @@ pub const Dev = struct {
             .qsa_pool = try d.loadK(m, "fn_qsa_pool", 128),
             .qsa_scores = try d.loadK(m, "fn_qsa_scores", 256),
             .qsa_select = try d.loadK(m, "fn_qsa_select", 256),
-            .attn_sparse = try d.loadK(m, "fn_attn_sparse", 16),
+            .attn_sparse = try d.loadK(m, "fn_attn_sparse", if (model.format == .tfq) 128 else 16),
             .attn_merge = try d.loadK(m, "fn_attn_merge", 16),
             .attn_gate = try d.loadK(m, "fn_attn_gate", 256),
             .router_1 = try d.loadK(m, "fn_router_dpas_1", 64),
@@ -240,17 +255,31 @@ pub const Dev = struct {
             .moe_sh_up_1 = try d.loadK(m, "fn_moe_sh_up_1", 64),
             .moe_sh_up_dpas = try d.loadK(m, "fn_moe_sh_up_dpas", 128),
             .moe_combine = try d.loadK(m, "fn_moe_combine", 256),
-            .moe_combine_pair = if (model.fp8) try d.loadK(m, "fn_moe_combine_pair", 256) else null,
-            .split_columns = if (model.fp8) try d.loadK(m, "fn_split_columns", 256) else null,
+            .moe_combine_pair = if (model.qwen4()) try d.loadK(m, "fn_moe_combine_pair", 256) else null,
+            .split_columns = if (model.qwen4()) try d.loadK(m, "fn_split_columns", 256) else null,
             .logits_part = try d.loadK(m, "fn_logits_part", 256),
             .logits_best = try d.loadK(m, "fn_logits_best", 256),
             .topk64_part = try d.loadK(m, "fn_topk64_part", 64),
             .bf16_to_f32 = try d.loadK(m, "fn_bf16_to_f32", 256),
         };
+        if (want_ctrl_fast) d.kf_ctrl = try ctrl_fast.loadKernels(&d);
+        if (model.format == .tfq) {
+            if (!@hasDecl(kbin, "tfq6") or kbin.tfq6.len == 0) return error.Qwen4TfqPrototypeDisabled;
+            const tm = try d.g.module(&kbin.tfq6);
+            d.tfq = .{
+                .dense = try d.loadK(m, "fn_ultra_dense", 64),
+                .hc_down = try d.loadK(m, "fn_ultra_hc_down", 64),
+                .hc_upmix = try d.loadK(m, "fn_ultra_hc_upmix", 64),
+                .prepare = try d.loadK(tm, "tfq6_slot_prepare", 128),
+                .project = try d.loadK(tm, "tfq6_slot_project", 128),
+                .sum = try d.loadK(tm, "tfq6_routed_sum", 128),
+                .shared = try d.loadK(tm, "tfq6_add_shared", 128),
+            };
+        }
         return d;
     }
 
-    fn loadK(d: *Dev, m: ze.H, name: [*:0]const u8, wg: u32) !ze.H {
+    pub fn loadK(d: *Dev, m: ze.H, name: [*:0]const u8, wg: u32) !ze.H {
         const k = try d.g.kernel(m, name);
         try ze.check(d.g.api.zeKernelSetGroupSize(k, wg, 1, 1));
         try d.g.indirect(k);

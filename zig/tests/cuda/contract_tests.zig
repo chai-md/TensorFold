@@ -6,6 +6,7 @@ const nemotron = @import("nemotron");
 const options = @import("contract_options");
 const check = @import("check.zig");
 const rows_k = @import("contract_rows.zig");
+const dense_rows_k = @import("contract_dense_rows.zig");
 const tail_k = @import("contract_norms_tail.zig");
 const tiles_k = @import("contract_rms_tiles.zig");
 const dory_k = @import("contract_dory.zig");
@@ -72,6 +73,7 @@ const images = struct {
 pub fn run(gpu: check.Gpu, args: []const [:0]const u8) !void {
     const opt = try @import("contract_shard.zig").parse(gpu.gpa, args);
     defer opt.deinit(gpu.gpa);
+    if (try gpu.ctx.capability() == 70) return @import("contract_volta.zig").run(gpu, opt);
     var t0: i96 = undefined;
     var listed: usize = undefined;
     const t = try registered(gpu, opt, &t0, &listed);
@@ -454,8 +456,7 @@ fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i
     for (&combines) |*x| try kernels.append(a, x.kernel());
     var dense_fns = try cuda.dense_rows.DenseRows.load(gpu.d);
     defer dense_fns.unload();
-    var denses: [moe_k.dense_entries]moe_k.DenseRows = undefined;
-    for (&denses, 0..) |*x, i| x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .tile = i, .g = &dense_fns };
+    var denses = try dense_rows_k.modes(gpu, s, &dense_fns, mods[5]);
     defer for (&denses) |*x| x.deinit();
     for (&denses) |*x| try kernels.append(a, x.kernel());
     var elementwise: elementwise_k.Set = .{};
@@ -584,8 +585,9 @@ fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i
     };
     defer for (&ink2_dflash2_probes) |*probe| probe.deinit();
     for (&ink2_dflash2_probes) |*probe| try kernels.append(a, probe.kernel());
-    const families = try @import("contract_family_sets.zig").Sets.init(gpu, s, a, &kernels, &affine4, cap);
+    const families = try @import("contract_family_sets.zig").Sets.init(gpu, s, mods[5], a, &kernels, &affine4, cap);
     defer families.deinit();
+    if (opt.words.len == 0) try families.repetition.group.verifyExtraCases();
     // int4's gates are family registrations, so `kernel-contract int4` selects them; the skipped-slot check is not one
     const int4 = try @import("contract_int4_run.zig").Set.init(gpu, s, a, &kernels);
     defer int4.deinit();

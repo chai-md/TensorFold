@@ -30,8 +30,6 @@ pub const Fill = struct {
     stops: [16]u32 = undefined,
     count: usize = 0,
     next: usize = 0,
-    from: usize = 0,
-    kept0: u64 = 0,
 };
 
 /// A kept row inside a prompt chunk (forward.Mark): its position, the n-gram history there and its side buffer.
@@ -52,9 +50,6 @@ pub const Lane = struct {
     first_row: ?[]u16 = null,
     id: u32 = 0,
 };
-
-/// The engine this thread's HIP calls go to.
-threadlocal var bound: ?*Engine = null;
 
 pub const Fx = struct {
     gpa: std.mem.Allocator,
@@ -136,6 +131,11 @@ pub const Fx = struct {
         );
     }
 
+    /// The offered store LaneHost uses for cross-request waiting, lookup and reports.
+    pub fn promptCache(f: *Fx) ?*pc.Store {
+        return if (f.store) |*st| st else null;
+    }
+
     /// How the kept states are copied: through the bounce buffer when there is one.
     pub fn copy(f: *Fx) snapshot.Copy {
         return .{ .d = &f.e.driver, .bounce = if (f.bounce) |b| b.bytes else &.{} };
@@ -182,6 +182,7 @@ pub const Fx = struct {
 
     fn free(f: *Fx, l: *Lane) void {
         f.e.stream.synchronize() catch {};
+        if (f.e.tail) |*t| t.clear();
         f.e.unlease(l.caches);
         if (l.head) |*h| h.deinit(f.gpa);
         l.streams.free();
@@ -191,10 +192,7 @@ pub const Fx = struct {
 
     pub fn of(ptr: *anyopaque) *Fx {
         const f: *Fx = @ptrCast(@alignCast(ptr));
-        if (bound != f.e) {
-            f.e.ctx.makeCurrent() catch |err| std.log.err("hipSetDevice on the lane thread: {s}", .{@errorName(err)});
-            bound = f.e;
-        }
+        serve.backend.bind(&f.e.ctx);
         return f;
     }
 
@@ -266,26 +264,22 @@ pub const Fx = struct {
         gop.value_ptr.* = lane;
         if (f.link != null) try f.send(&.{ @backingInt(worker.Op.begin), lane.id, slot });
         const fill = &lane.fill.?;
-        if (f.store) |*st| {
-            var arena: std.heap.ArenaAllocator = .init(f.gpa);
-            defer arena.deinit();
-            const previous_salt = st.salt;
-            st.salt = s.cache_salt;
-            defer st.salt = previous_salt;
-            fill.kept0 = st.counts.kept;
-            const plan = st.begin(
-                arena.allocator(),
-                if (s.key.len != 0) s.key else prompt,
-                s.history_len,
-                s.shared_prefixes,
-                &.{},
-                lane,
-                &.{},
-            ) catch pc.Plan{};
-            fill.at = plan.from;
-            fill.from = plan.from;
-            fill.count = @min(plan.marks.len, fill.stops.len);
-            for (plan.marks[0..fill.count], 0..) |mk, i| fill.stops[i] = mk;
+        fill.count = @min(s.reuse.marks.len, fill.stops.len);
+        for (s.reuse.marks[0..fill.count], 0..) |mk, i| fill.stops[i] = mk;
+        if (s.reuse.saved) |saved| {
+            const kept: *snapshot.Saved = @ptrCast(@alignCast(saved));
+            if (kept.at != s.reuse.at or kept.at == 0 or kept.at >= prompt.len) {
+                s.reuse_failed = true;
+            } else {
+                states.restore(f, s, saved) catch |err| switch (err) {
+                    error.RestoreRefused, error.SnapshotTooLong, error.UnknownSnapshot => {
+                        s.reuse_failed = true;
+                        s.reuse_error = err;
+                    },
+                    else => return err,
+                };
+                if (!s.reuse_failed) fill.at = kept.at;
+            }
         }
         s.cached = @intCast(fill.at);
         return lane;
@@ -348,7 +342,7 @@ pub const Fx = struct {
         fill.next = taken;
         const live = fill.next < fill.count and to == fill.stops[fill.next];
         if (live) fill.next += 1;
-        f.keeps = .{ .lane = lane, .s = s, .marks = held, .n = n_marks, .live = if (live) to else null, .last = last, .from = fill.from, .kept0 = fill.kept0 };
+        f.keeps = .{ .lane = lane, .s = s, .marks = held, .n = n_marks, .live = if (live) to else null };
         if (!last or f.link != null) states.settle(f); // the other ranks take each keep in step order
         if (!last) return false;
         try hip.raw.copy(lane.streams, 0, out.streams.ptr + (rows - 1) * row_bytes, row_bytes, e.stream.handle);
@@ -443,19 +437,21 @@ pub const Fx = struct {
             try f.send(f.msg.items);
         }
         const done = try e.round(segs[0..windows.len], pick);
-        const fw = done.out;
-        const row_bytes = m.dims.wide() * m.act.size();
-        var off: usize = 0;
-        for (windows) |w| {
-            const lane = f.lanes.get(w.stream).?;
-            try hip.raw.copy(lane.streams, 0, fw.streams.ptr + off * row_bytes, w.rows() * row_bytes, e.stream.handle);
-            off += w.rows();
+        if (e.tail == null) {
+            const fw = done.out;
+            const row_bytes = m.dims.wide() * m.act.size();
+            var copy_off: usize = 0;
+            for (windows) |w| {
+                const lane = f.lanes.get(w.stream).?;
+                try hip.raw.copy(lane.streams, 0, fw.streams.ptr + copy_off * row_bytes, w.rows() * row_bytes, e.stream.handle);
+                copy_off += w.rows();
+            }
         }
         const o = e.ops(&e.arena);
         const logits = done.logits;
         var reqs: [forward.max_segs * cache.max_window]draw.Request = undefined;
         var drawn: [forward.max_segs * cache.max_window]u32 = undefined;
-        off = 0;
+        var off: usize = 0;
         for (windows) |w| {
             const n = w.rows();
             const words = if (w.masks.len > 0) w.masks.len / n else 0;
@@ -467,7 +463,10 @@ pub const Fx = struct {
             off += n;
         }
         if (total > e.drawer.rows) return error.WindowTooWide;
-        try e.drawer.draw(o, e.stream, logits, reqs[0..total], drawn[0..total], false);
+        const argmaxed = e.tail != null and draw.needsArgmax(reqs[0..total]);
+        if (e.tail != null) try @import("tail.zig").verify(f, windows, done, argmaxed);
+        try e.drawer.draw(o, e.stream, logits, reqs[0..total], drawn[0..total], argmaxed);
+        @import("tail.zig").afterRead(e);
         off = 0;
         for (windows, out, 0..) |w, *v, i| {
             const n = w.rows();
@@ -510,3 +509,15 @@ pub const Fx = struct {
         f.free(kv.value);
     }
 };
+
+test "Flash Next HIP offers its real prompt store to LaneHost only when reuse is enabled" {
+    var f: Fx = .{ .gpa = std.testing.allocator, .e = undefined, .streams = 1, .ones = undefined, .draft_ids = &.{}, .drafts = 0 };
+    try std.testing.expect(f.promptCache() == null);
+    f.store = pc.Store.init(f.gpa, .{ .ptr = &f, .vtable = &.{ .bytes = states.bytes, .save = states.save, .restore = states.restore, .drop = states.drop } }, .{ .lookahead = 1, .planned = true, .grid = 64 }, 1 << 20);
+    defer if (f.store) |*st| st.deinit();
+    const offered = f.promptCache().?;
+    if (f.store) |*st| try std.testing.expectEqual(st, offered) else return error.ExpectedPromptStore;
+    var saved: u8 = 0;
+    try std.testing.expectError(error.NoStream, states.save(&f, null, 64));
+    try std.testing.expectError(error.NoStream, states.restore(&f, null, &saved));
+}

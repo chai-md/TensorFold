@@ -10,6 +10,7 @@ pub fn Gpu(comptime C: type) type {
     const Routed = if (@hasDecl(C, "tfq5")) @import("cuda_experts.zig").Experts(C) else void;
     const Tfp6 = if (@hasDecl(C, "tfq6")) @import("cuda_tfq6_experts.zig").Experts(C) else void;
     const Exlr8 = if (@hasDecl(C, "exlr8")) @import("cuda_exlr8.zig").Experts(C) else void;
+    const Exl3 = if (@hasDecl(C, "exl3_experts")) @import("cuda_exl3.zig").Weights(C) else void;
     const Projection = core.weight_only_cuda_adapter(core.weight_only, C);
     const Activation = core.hc_activation_cuda_adapter(core.hc_activation, C);
     const Pointwise = core.hc_pointwise_cuda_adapter(core.hc_pointwise, C);
@@ -22,10 +23,13 @@ pub fn Gpu(comptime C: type) type {
         pub const Storage = B;
         pub const kind: @import("native_admission.zig").Backend = .cuda;
         pub const projection_rows = core.weight_only.max_rows; // Ops.project slices longer calls
+        /// The ANE prompt share exists only on the Metal backend.
+        pub const has_ane = false;
         pub const Images = struct { projection: []const u8, hc_scalar: []const u8, hc: []const u8, gdn: []const u8, attention: []const u8, batch: []const u8, ple: []const u8 };
         experts: ?Routed = null,
         tfp6: ?Tfp6 = null,
         exlr8: ?Exlr8 = null,
+        exl3: ?Exl3 = null,
         backend: *B,
         c: *const cfg.Config,
         rounding: core.hc_pointwise.Rounding,
@@ -33,6 +37,8 @@ pub fn Gpu(comptime C: type) type {
         activation: ?Activation.Kernels = null,
         pointwise: ?Pointwise.Kernels = null,
         hc: ?Hc = null,
+        hcn_k256: ?C.Function = null,
+        hcn_downact: ?C.Function = null,
         gdn: ?Gdn = null,
         attention: ?Attention = null,
         lexical: ?Ple = null,
@@ -50,6 +56,10 @@ pub fn Gpu(comptime C: type) type {
             errdefer out.drop();
             out.projection = try Projection.Kernels.load(b.driver, images.projection, false);
             out.activation = try Activation.Kernels.load(b.driver, images.hc_scalar, false);
+            if (c.hidden == 2048 and c.streams == 4 and c.lowrank == 256) {
+                out.hcn_k256 = out.projection.?.module.function("tf_qwen4_hcn_upmix_k256") catch null;
+                out.hcn_downact = out.activation.?.module.function("tf_qwen4_hcn_downact_k256") catch null;
+            }
             out.pointwise = try Pointwise.Kernels.load(b.driver, images.hc_scalar, false);
             out.hc = try Hc.load(b.driver, images.hc, .{ .hidden = c.hidden, .streams = c.streams });
             try out.hc.?.bindDense(try out.activation.?.module.function("qwen4_dense_act"));
@@ -79,6 +89,14 @@ pub fn Gpu(comptime C: type) type {
             if (Exlr8 == void) return error.Qwen4RoutedLayer;
             g.exlr8 = try Exlr8.load(a, g, source);
         }
+        pub fn exl3Bytes(reader: *@import("reader.zig").Reader, c: *const cfg.Config, rows: usize) !usize {
+            if (Exl3 == void) return error.Qwen4RoutedLayer;
+            return Exl3.bytes(reader, c, rows);
+        }
+        pub fn loadExl3(g: *Self, a: std.mem.Allocator, reader: *@import("reader.zig").Reader, matrices: anytype, rows: usize, p: *cfg.Problem) !void {
+            if (Exl3 == void) return error.Qwen4RoutedLayer;
+            g.exl3 = try Exl3.load(a, reader, g, matrices, rows, p);
+        }
         pub fn usesTfp6(_: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
             return Tfp6 != void and @import("cuda_tfq6_pack.zig").marked(io, dir);
         }
@@ -96,6 +114,8 @@ pub fn Gpu(comptime C: type) type {
             try packed_experts.shared(g, layer, x, acts, out);
         }
         pub fn expertsForward(g: *Self, layer: usize, x: Tensor, logits: Tensor, shared_gate: Tensor, shared: Tensor, picks: Tensor, weights: Tensor, acts: Tensor, expert_out: Tensor, y: Tensor) !void {
+            if (Exl3 != void) if (g.exl3) |*v|
+                return v.forward(g.backend.stream, layer, x, logits, shared_gate, shared, picks, weights, y);
             if (Exlr8 != void) if (g.exlr8) |*v|
                 return v.forward(g, layer, x, logits, shared_gate, shared, picks, weights, acts, expert_out, y);
             if (Tfp6 != void) if (g.tfp6) |*v|
@@ -107,6 +127,7 @@ pub fn Gpu(comptime C: type) type {
             if (Exlr8 != void) if (g.exlr8) |*e| e.deinit();
             if (Routed != void) if (g.experts) |*e| e.deinit();
             if (Tfp6 != void) if (g.tfp6) |*e| e.deinit();
+            if (Exl3 != void) if (g.exl3) |*e| e.deinit();
             inline for (.{ "lexical", "gdn", "hc", "pointwise", "activation", "projection" }) |field| if (@field(g, field)) |*k| k.module.unload();
             if (g.attention) |*k| {
                 k.batch.unload();
@@ -160,7 +181,62 @@ pub fn Gpu(comptime C: type) type {
             var p = w.params;
             p.rows = @intCast(x.rows);
             if (y.rows != x.rows or y.width != w.params.n) return error.Qwen4ProjectionShape;
+            if (Exl3 != void and w.exl3_halves != 0) {
+                const exl3 = if (g.exl3) |*v| v else return error.Qwen4RoutedLayer;
+                return exl3.project(g.backend.stream, w, x, y);
+            }
             try g.projection.?.encode(g.backend.stream, p, try view(Projection.View, &x), raw(Projection.View, &w.weight), raw(Projection.View, &w.scales), raw(Projection.View, &w.biases), try view(Projection.View, &y));
+        }
+        fn hcnWeight(w: Model.Matrix) bool {
+            const p = w.params;
+            return w.exl3_halves == 0 and p.group == 64 and (p.format == .bf16 or (p.format == .mlx8 and p.scale_kind == .bf16));
+        }
+        pub fn canHcnDownAct(g: *const Self, w: Model.Matrix, normed: Tensor, streams: usize) bool {
+            return g.hcn_downact != null and streams == 4 and normed.rows > 0 and normed.rows <= projection_rows and
+                normed.kind == .bf16 and normed.width == 8192 and w.params.n == 256 and w.params.k == 8192 and hcnWeight(w);
+        }
+        pub fn hcnDownAct(g: *Self, w: Model.Matrix, normed: Tensor, low: Tensor) !void {
+            var args: C.Args = .{};
+            args.add(normed.buffer.ptr + normed.offset);
+            for ([_]C.DeviceBuffer{ w.weight, w.scales, w.biases }) |buf| args.add(buf.ptr);
+            args.add(low.buffer.ptr + low.offset);
+            args.add(@as(c_int, @intFromBool(w.params.format == .mlx8)));
+            try C.launch.launch(g.hcn_downact.?, .{ .grid = .{ .x = 256, .y = @intCast(low.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+        }
+        pub fn canHcnUpMix(g: *const Self, w: Model.Matrix, low: Tensor, normed: Tensor, streams: usize) bool {
+            return g.hcn_k256 != null and streams == 4 and low.rows > 0 and low.rows <= projection_rows and
+                low.kind == .bf16 and low.width == 256 and normed.kind == .bf16 and normed.rows == low.rows and normed.width == 8192 and
+                w.params.k == 256 and w.params.n == 8192 and hcnWeight(w);
+        }
+        pub fn hcnUpMix(g: *Self, w: Model.Matrix, low: Tensor, normed: Tensor, mixed: Tensor) !void {
+            var args: C.Args = .{};
+            args.add(low.buffer.ptr + low.offset);
+            for ([_]C.DeviceBuffer{ w.weight, w.scales, w.biases }) |buf| args.add(buf.ptr);
+            args.add(normed.buffer.ptr + normed.offset);
+            args.add(mixed.buffer.ptr + mixed.offset);
+            args.add(@as(c_int, @intFromBool(w.params.format == .mlx8)));
+            try C.launch.launch(g.hcn_k256.?, .{ .grid = .{ .x = 1024, .y = @intCast(low.rows) }, .block = .{ .x = 256 } }, g.backend.stream, &args);
+        }
+        pub fn supportsFusedArgmax(g: *const Self, w: Model.Matrix) bool {
+            const proj = g.projection orelse return false;
+            return proj.supportsFusedArgmax(w.params);
+        }
+        pub fn projectArgmax(g: *Self, scratch: *Scratch, w: Model.Matrix, x: Tensor, out_buffer: C.DeviceBuffer, out_offset: usize) !void {
+            var p = w.params;
+            p.rows = @intCast(x.rows);
+            if (x.width != w.params.k or x.kind != .bf16) return error.Qwen4ProjectionShape;
+            const xv = try view(Projection.View, &x);
+            const wv = raw(Projection.View, &w.weight);
+            const rx: core.weight_only.Range = .{ .address = try std.math.add(usize, @intCast(x.buffer.ptr), x.offset), .len = xv.len };
+            const rw: core.weight_only.Range = .{ .address = @intCast(w.weight.ptr), .len = wv.len };
+            const plan = try core.weight_only.argmaxPlan(p, rx, rw);
+            const mark = scratch.used;
+            defer scratch.rewind(mark) catch unreachable;
+            const parts = try scratch.take(1, plan.parts_u32_cuda, .i32);
+            const out_bytes = try std.math.mul(usize, x.rows, 4);
+            const ob = out_buffer;
+            const ov: Projection.View = .{ .buffer = &ob, .offset = out_offset, .len = out_bytes };
+            try g.projection.?.encodeArgmax(g.backend.stream, p, xv, wv, try view(Projection.View, &parts), ov);
         }
         pub fn hcNorm(g: *Self, n: Model.Norm, x: Tensor, sums: Tensor, y: Tensor, eps: f32) !void {
             if (!n.prepared) return error.Qwen4NormNotPrepared;
@@ -261,7 +337,7 @@ pub fn Gpu(comptime C: type) type {
                     pooled.offset += (plan.first_pool + i) * g.c.index_dim * 2;
                     try g.note(layer, "self_attn", "pooled", pooled, 1, g.c.index_dim, .bf16, (plan.first_pool + i + 1) * g.c.index_ratio - 1);
                 }
-                for (0..x.rows) |r| if (plan.complete[r] > 0) {
+                for (0..x.rows) |r| if (plan.needs_scores and plan.sparse[r] != 0) {
                     var scores = views[13];
                     scores.offset += r * z.score_stride * 4;
                     try g.note(layer, "self_attn", "scores", scores, 1, @intCast(plan.complete[r]), .f32, r);

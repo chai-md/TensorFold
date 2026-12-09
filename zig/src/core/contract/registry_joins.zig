@@ -67,9 +67,13 @@ pub const nvcc_133_after = @import("flashnext_tile_records.zig").cuda_133 ++
     @import("paging_pending.zig").cuda_133 ++
     @import("experts_bf16_records.zig").cuda_133 ++
     @import("int4_records.zig").cuda_133;
-pub const cuda_sets_after = [_]registry.CudaSet{.{ .release = .{ .major = 13, .minor = 4 }, .usage = &@import("mhc_cuda_records.zig").cuda_134 }};
+pub const cuda_sets_after = [_]registry.CudaSet{
+    .{ .release = .{ .major = 13, .minor = 4 }, .usage = &@import("mhc_cuda_records.zig").cuda_134 },
+    .{ .release = .{ .major = 13, .minor = 5 }, .usage = &(@import("dense_rows_cuda_pending.zig").cuda_135 ++ @import("dsv41_release_records.zig").cuda_135) },
+};
 pub const cuda_pending = @import("gemma_exlr8_records.zig").cuda ++ @import("draft_staged_records.zig").records ++ @import("draft_gather_records.zig").records ++ @import("qwen_exlr8_records.zig").cuda ++ @import("exlr8_records.zig").cuda ++ @import("mhc_cuda_records.zig").cuda ++ @import("loop_cuda_records.zig").cuda ++ @import("glm_decode_records.zig").records ++
     @import("roce_sum_records.zig").records ++
+    @import("uocr_cuda_records.zig").cuda ++
     @import("qwen_whole_records.zig").records ++
     @import("qwen_decode_w2_records.zig").records ++
     @import("qwen_merge_wide_records.zig").records ++
@@ -84,6 +88,7 @@ pub const cuda_pending = @import("gemma_exlr8_records.zig").cuda ++ @import("dra
     @import("moss_image_encoder_records.zig").records ++
     @import("moss_image_decoder_records.zig").records ++
     @import("weight_only_records.zig").cuda ++
+    @import("weight_only_fast_records.zig").cuda ++
     @import("hc_activation_records.zig").cuda ++
     @import("qwen4_records.zig").cuda ++
     @import("qwen4_moe_records.zig").cuda ++
@@ -92,8 +97,10 @@ pub const cuda_pending = @import("gemma_exlr8_records.zig").cuda ++ @import("dra
     @import("ricursive_attn_records.zig").cuda ++
     @import("ricursive_dflash2_attn_records.zig").cuda ++
     @import("ricursive_dflash2_records.zig").cuda ++
+    @import("inkling2_ops_records.zig").pending ++
     @import("registry_media.zig").cuda_pending ++
-    @import("h3_image_cuda_records.zig").records;
+    @import("h3_image_cuda_records.zig").records ++
+    @import("dense_rows_cuda_pending.zig").records;
 pub const metal_before = @import("fsr_records.zig").metal ++
     @import("tfq3_records.zig").metal ++
     @import("scale_index_records.zig").metal ++
@@ -104,12 +111,14 @@ pub const all_metal = @import("gemma_exlr8_records.zig").metal ++ @import("exlr8
     registry.metal ++
     @import("q27_mixed_records.zig").records ++
     @import("q27_qk_records.zig").records ++
+    @import("qwen27_records.zig").metal ++
     @import("delta_slots_records.zig").records ++
     @import("delta_slots_records.zig").columns ++
     @import("q27_out_sums_records.zig").records ++
     @import("flashnext_pending.zig").records ++
     @import("simd_pairs_records.zig").records ++
     @import("simd_half_records.zig").records ++
+    @import("glm_ep_records.zig").records ++
     @import("metal_pair_records.zig").records ++
     @import("glm_rows_records.zig").records ++
     @import("glm_launch_records.zig").records ++
@@ -119,12 +128,14 @@ pub const all_metal = @import("gemma_exlr8_records.zig").metal ++ @import("exlr8
     @import("glm_mtp_records.zig").records ++
     @import("row_wide_records.zig").records ++
     @import("weight_only_records.zig").metal ++
+    @import("weight_only_fast_records.zig").metal ++
     @import("grouped_records.zig").metal ++
     @import("prompt_index_records.zig").metal ++
     @import("hc_activation_records.zig").metal ++
     @import("qwen4_records.zig").metal ++
     @import("qwen4_dflash2_records.zig").metal ++
     @import("qwen4_blocks_records.zig").metal ++
+    @import("qwen35_ane_records.zig").records ++
     @import("tree_round_metal_records.zig").records ++
     @import("q27_stack_records.zig").records ++
     @import("lfm2_records.zig").records ++
@@ -157,6 +168,7 @@ pub const all_metal = @import("gemma_exlr8_records.zig").metal ++ @import("exlr8
     @import("inkling2_exl3_draft_metal_records.zig").records ++
     @import("inkling2_mma_metal_records.zig").records ++
     @import("inkling2_dense_metal_records.zig").records ++
+    @import("inkling2_units_metal_records.zig").records ++
     @import("inkling2_loop_metal_records.zig").records ++
     @import("inkling2_runtime_metal_records.zig").records ++
     @import("inkling2_tree_metal_records.zig").records ++
@@ -169,9 +181,12 @@ pub const all_metal = @import("gemma_exlr8_records.zig").metal ++ @import("exlr8
     @import("flint_records.zig").records ++
     @import("hy4_records.zig").metal ++
     @import("uocr_records.zig").records ++
+    @import("qwen3_asr_metal_records.zig").records ++
     @import("bolt_records.zig").records ++
     @import("steer_records.zig").metal ++
-    @import("ricursive_records.zig").records;
+    @import("ricursive_records.zig").records ++
+    @import("dory_metal_records.zig").records ++
+    @import("zonos3_records.zig").records;
 pub const landed_cuda = registry.cuda ++ @import("muse_cuda_records.zig").cuda ++
     @import("dory_cuda_records.zig").cuda ++
     @import("ricursive_tp2_records.zig").cuda ++
@@ -193,6 +208,7 @@ pub const landed_cuda = registry.cuda ++ @import("muse_cuda_records.zig").cuda +
     @import("flashnext_heads_records.zig").records ++
     @import("glm_f32w_pending.zig").records ++
     @import("penalty_sampling_records.zig").records ++
+    registry.repetition_sampling.records ++
     @import("flashnext_attn_lanes_pending.zig").records ++
     @import("flashnext_loop_records.zig").records ++
     @import("glm_l2pf_pending.zig").records;
@@ -203,6 +219,7 @@ pub const all_cuda = @import("qmmf_prompt_records.zig").records ++
     @import("nvfp4_tile_pending.zig").records ++
     landed_cuda ++
     dsv41_pending ++
+    @import("dsv41_release_records.zig").cuda ++
     @import("inc4_pending.zig").trees ++
     @import("inc4_pending.zig").rows ++
     @import("affine_verify_records.zig").records;
@@ -223,6 +240,7 @@ test {
     _ = @import("inkling2_exl3_draft_metal_records.zig");
     _ = @import("inkling2_mma_metal_records.zig");
     _ = @import("inkling2_dense_metal_records.zig");
+    _ = @import("inkling2_units_metal_records.zig");
     _ = @import("inkling2_loop_metal_records.zig");
     _ = @import("inkling2_runtime_metal_records.zig");
     _ = @import("inkling2_tree_metal_records.zig");
@@ -234,6 +252,7 @@ test {
     _ = @import("inkling2_dflash2_metal_records.zig");
     _ = @import("inkling2_small_metal_records.zig");
     _ = @import("zonos3_cuda_records.zig");
+    _ = @import("qwen35_ane_records.zig");
     _ = @import("hy4_ihc_hc_records.zig");
     _ = @import("qmmf_many_records.zig");
     _ = @import("hy4_route_rows_records.zig");
@@ -241,4 +260,6 @@ test {
     _ = @import("hy4_mla_paged_records.zig");
     _ = @import("hy4_index_paged_records.zig");
     _ = @import("qwen4_blocks_records.zig");
+    _ = @import("dory_metal_records.zig");
+    _ = @import("dsv41_release_records.zig");
 }

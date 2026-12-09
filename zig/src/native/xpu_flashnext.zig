@@ -20,7 +20,7 @@ const Spec = struct {
     pub const plain_cache_rules: api.prompt_cache.Rules = .{ .chunk = 1, .chunk_starts = false, .min_prompt = 256, .tail = true };
 
     pub fn plainSequences(e: *const Engine) bool {
-        return e.r.shp.model.fp8;
+        return e.r.shp.model.qwen4() and e.r.df == null;
     }
 
     pub fn promptRows(e: *const Engine) u32 {
@@ -123,7 +123,9 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         return null;
     }
     const mtp_env = try settings.read(?bool, "XPU_MTP", null);
-    const want_mtp = if (mtp_env == false) false else o.drafts;
+    const drafter: ?[]const u8 = if (o.drafts) o.drafter else null;
+    const want_mtp = if (mtp_env == false or drafter != null) false else o.drafts;
+    const tap_mixed = (try settings.read(u32, "XPU_DFLASH2_TAP_MODE", 1)) == 1;
     const chunk_busy: u32 = try settings.read(u32, "XPU_CHUNK", @intCast(fn_xpu.ld.chunk_rows));
     const solo_default: u32 = @max(chunk_busy, @as(u32, @intCast(fn_xpu.ld.default_solo_rows)));
     const chunk_solo: u32 = try settings.read(u32, "XPU_CHUNK_SOLO", solo_default);
@@ -139,6 +141,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
     const mtp_depth: u32 = try settings.read(u32, "XPU_MTP_DEPTH", 6);
     const mtp_conf: f64 = try settings.read(f64, "XPU_MTP_CONF", -0.4);
     const host_cache: bool = try settings.read(bool, "XPU_HOST_CACHE", false);
+    const ctrl_fast: bool = try settings.read(bool, "XPU_CTRL_FAST", false);
 
     const engine = fn_xpu.Engine.init(gpa, io, o.dir, .{
         .context = @intCast(window),
@@ -149,6 +152,9 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .mtp_drafts = mtp_depth,
         .mtp_conf = mtp_conf,
         .host_cache = host_cache,
+        .drafter = drafter,
+        .dflash2_tap_mixed = tap_mixed,
+        .ctrl_fast = ctrl_fast,
     }) catch |err| {
         problem.* = try std.fmt.allocPrint(a, "the XPU engine could not load the Flash Next checkpoint from {s} at tp={d}: {s}", .{ o.dir, tp, @errorName(err) });
         return null;
@@ -203,12 +209,12 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         gpa,
         "Intel GPU engine: {s} (tp={d}, {d:.2} GiB/GPU, {d:.1} GiB PLE in host RAM, context {d}{s}; {d} stream(s), cache={s})",
         .{
-            if (engine.r.shp.model.fp8) "Qwen4-35B-A3B FP8 W8A16" else if (engine.r.shp.model.layers == 40) "Qwen4-35B-A3B MLX-Q4-G32" else "Qwen3.8 Flash Next",
+            engine.r.shp.model.name(),
             tp,
             @as(f64, @floatFromInt(engine.allocatedBytesPerRank())) / (1 << 30),
             @as(f64, @floatFromInt(engine.r.ngram.total_bytes)) / (1 << 30),
             window,
-            if (drafted) ", MTP drafts on" else ", plain decode",
+            if (!drafted) ", plain decode" else if (engine.r.df != null) ", DFlash2 drafts on" else ", MTP drafts on",
             h.backend.streams,
             engine.cacheName(),
         },
@@ -221,6 +227,7 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, o: api.Open, problem: *[]c
         .context_fitted = true,
         .startup = h.startup,
         .logprobs = engine.r.shp.model.layers == 40,
+        .draft_sources = .{ .drafter = if (engine.r.df != null) .{ .kind = "DFlash2", .name = o.drafter_name orelse o.drafter orelse "" } else null },
     });
 
     const left_after_streams = mem_free -| (@as(u64, extra) * per_seq);

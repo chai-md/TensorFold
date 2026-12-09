@@ -3,7 +3,7 @@ const std = @import("std");
 const e = @import("environment.zig");
 const t = std.testing;
 const a = t.allocator;
-const all: e.Flags = .{ .cuda = true, .metal = true, .xpu = true, .slide = true, .hooks = true, .dsv41 = true, .gemma4 = true, .drama3 = true, .glm = true, .flashnext = true, .nemotron = true, .minimax_m3 = true, .chat = true, .hub = true };
+const all: e.Flags = .{ .cuda = true, .metal = true, .xpu = true, .cpu = true, .slide = true, .hooks = true, .dsv41 = true, .gemma4 = true, .drama3 = true, .glm = true, .flashnext = true, .nemotron = true, .minimax_m3 = true, .chat = true, .hub = true, .model_switch = true, .stage = true };
 const Env = struct {
     name: []const u8,
     raw: ?[]const u8,
@@ -111,7 +111,8 @@ test "environment: valid forms remain raw numbers before existing consumer clamp
 test "environment: range, enum, whitespace and native prompt geometry refusals are explicit" {
     for ([_][2][]const u8{
         .{ "TENSORFOLD_MAX_PDF_PAGES", "0" },                     .{ "TENSORFOLD_PRESSURE_CACHE_PERCENT", "101" },
-        .{ "TENSORFOLD_PREFIX_WAIT_MS", "+1" },                   .{ "TENSORFOLD_RESTORE_PREFETCH", "+1" },
+        .{ "TF_QWEN35_CPU_THREADS", "0" },                        .{ "TF_QWEN35_CPU_THREADS", "256" },
+        .{ "TF_QWEN35_CPU_WINDOWS", "yes" },                      .{ "TF_QWEN35_CPU_TRACE", "2" },
         .{ "TF_CUDA_SEGMENTS", "0" },                             .{ "TF_CUDA_SEGMENTS", "5" },
         .{ "TF_CUDA_CARVEOUT", "true" },                          .{ "TF_CUDA_CARVEOUT", "01" },
         .{ "TF_CUDA_CARVEOUT_SOURCE", "1" },                      .{ "TF_CUDA_CARVEOUT_SOURCE", "drm " },
@@ -131,6 +132,7 @@ test "environment: range, enum, whitespace and native prompt geometry refusals a
         .{ "TF_DSPINE_WINDOW", "15" },                            .{ "TF_DSPINE_WINDOW", "8193" },
         .{ "TF_QWEN_KV_PAGE_TEST", "2147483648" },                .{ "TF_QWEN_KV_PAGE_TEST", "0" },
         .{ "TF_Q27_GEMM", "wide" },                               .{ "TF_Q27_GEMM", "NARROW" },
+        .{ "TF_QWEN4_CUDA_EXL3", "2" },                           .{ "TF_QWEN4_CUDA_EXL3", "true" },
         .{ "TF_Q27_TAIL", "on" },                                 .{ "TF_Q27_TAIL", "OFF" },
         .{ "TF_Q27_POCKET_OFF", "no\ncontrol" },                  .{ "TF_QWEN_KEEP_LATE", "2" },
         .{ "TF_TIMING", "2" },                                    .{ "TF_NO_TREES", "true" },
@@ -169,6 +171,19 @@ test "environment: a path setting keeps its text exactly, reads blank as unset a
     // the daemon's key row holds the secret itself: the same refusal, with the carveout on and the daemon as the source
     const secret = (try e.refusal(arena.allocator(), CarveEnv{ .name = "TF_CUDA_CARVEOUT_KEY", .raw = pasted, .carveout = "1", .source = "daemon" }, all)).?;
     try t.expect(std.mem.indexOf(u8, secret, "PASTEDKEY") == null and std.mem.indexOf(u8, secret, "TF_CUDA_CARVEOUT_KEY") != null);
+}
+
+test "environment: a switch-only setting stays out of an opt-out startup and is refused with --allow-switch" {
+    const name = "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S";
+    try t.expect((try e.refusal(a, Env{ .name = name, .raw = "typo" }, .{})) == null); // the switch is off
+    try t.expect((try e.refusal(a, Env{ .name = name, .raw = "0" }, .{})) == null);
+    for ([_][]const u8{ "typo", "0", "601", "-1" }) |raw| {
+        try t.expectError(error.InvalidEnvironment, e.parse(name, raw));
+        const why = (try e.refusal(a, Env{ .name = name, .raw = raw }, .{ .model_switch = true })).?;
+        defer a.free(why);
+        try t.expect(std.mem.indexOf(u8, why, name) != null);
+    }
+    try t.expect(try e.value(u64, name, null, 120) == 120);
 }
 
 test "environment: explicit flags and disabled features retain their old precedence" {
@@ -325,7 +340,7 @@ test "environment: a legacy alias is checked only while its canonical name is un
 }
 
 test "environment: the Metal Qwen and slide-learning switches take their forms, read blank as unset and name a refusal" {
-    const flags = [_][:0]const u8{ "GLM_ROUND_PROF", "TF_Q27_MTP_GPU_PICK", "TF_QWEN27_MESSAGE_STARTS", "TF_QWEN27_SLOT_RESUME", "TF_QWEN27_SHARED_PREFIX", "TF_QWEN27_METAL_KV_PAGES", "TF_QWEN27_JOIN", "TF_QWEN27_TIED_HEAD", "TF_QWEN35_METAL_KV_PAGES", "TF_INK2_PROF", "TF_INKLING2_DRAFT_HEAD_Q4", "TF_INKLING2_BATCH_RESET", "GLM_DRAFT_HEAD_Q4", "TF_SLIDE_TAKE_OUT_CHECK", "TF_SLIDE_TAP_CHECK", "TF_INKLING2_PREFILL_CHUNKS", "TF_INKLING2_FEWER_LAUNCHES" };
+    const flags = [_][:0]const u8{ "GLM_ROUND_PROF", "TF_Q27_MTP_GPU_PICK", "TF_QWEN27_MESSAGE_STARTS", "TF_QWEN27_SLOT_RESUME", "TF_QWEN27_SHARED_PREFIX", "TF_QWEN27_METAL_KV_PAGES", "TF_QWEN27_JOIN", "TF_QWEN27_TIED_HEAD", "TF_QWEN35_METAL_KV_PAGES", "TF_INK2_PROF", "TF_INKLING2_DRAFT_HEAD_Q4", "TF_INKLING2_BATCH_RESET", "GLM_DRAFT_HEAD_Q4", "TF_SLIDE_TAKE_OUT_CHECK", "TF_SLIDE_TAP_CHECK", "TF_INKLING2_PREFILL_CHUNKS", "TF_INKLING2_FEWER_LAUNCHES", "TF_INKLING2_UNIT_SUMS" };
     for (flags) |name| {
         try t.expectEqual(@as(?u64, 0), try e.parse(name, "0"));
         try t.expectEqual(@as(?u64, 1), try e.parse(name, "1"));
@@ -349,6 +364,7 @@ test "environment: the Metal Qwen and slide-learning switches take their forms, 
     try t.expect(!(try e.value(bool, "TF_INKLING2_PREFILL_CHUNKS", null, false)) and !(try e.value(bool, "TF_INKLING2_PREFILL_CHUNKS", "0", false)) and try e.value(bool, "TF_INKLING2_PREFILL_CHUNKS", "1", false));
     try t.expect(!(try e.value(bool, "TF_INKLING2_DRAFT_HEAD_Q4", null, false)) and !(try e.value(bool, "TF_INKLING2_DRAFT_HEAD_Q4", " ", false)) and !(try e.value(bool, "TF_INKLING2_DRAFT_HEAD_Q4", "0", false)) and try e.value(bool, "TF_INKLING2_DRAFT_HEAD_Q4", "1", false));
     try t.expect(!(try e.value(bool, "TF_INKLING2_BATCH_RESET", null, false)) and !(try e.value(bool, "TF_INKLING2_BATCH_RESET", " ", false)) and !(try e.value(bool, "TF_INKLING2_BATCH_RESET", "0", false)) and try e.value(bool, "TF_INKLING2_BATCH_RESET", "1", false));
+    try t.expect(!(try e.value(bool, "TF_INKLING2_UNIT_SUMS", null, false)) and !(try e.value(bool, "TF_INKLING2_UNIT_SUMS", " ", false)) and !(try e.value(bool, "TF_INKLING2_UNIT_SUMS", "0", false)) and try e.value(bool, "TF_INKLING2_UNIT_SUMS", "1", false));
     try t.expect(!(try e.value(bool, "TF_INK2_PROF", null, false)) and !(try e.value(bool, "TF_INK2_PROF", " ", false)) and !(try e.value(bool, "TF_INK2_PROF", "0", false)) and try e.value(bool, "TF_INK2_PROF", "1", false));
     try t.expect(!(try e.value(bool, "TF_INKLING2_FEWER_LAUNCHES", null, false)) and !(try e.value(bool, "TF_INKLING2_FEWER_LAUNCHES", " ", false)) and !(try e.value(bool, "TF_INKLING2_FEWER_LAUNCHES", "0", false)) and try e.value(bool, "TF_INKLING2_FEWER_LAUNCHES", "1", false));
 }
@@ -419,4 +435,46 @@ test "environment: canonical RoPE is strictly default-off with an explicit 1 opt
         try t.expect(!try e.value(bool, "TF_CANONICAL_ROPE", raw, false));
     try t.expect(try e.value(bool, "TF_CANONICAL_ROPE", "1", false));
     try t.expectError(error.InvalidEnvironment, e.value(bool, "TF_CANONICAL_ROPE", "true", false));
+}
+
+test "environment: each stage ring setting is refused by name past its rank bounds, list form or path form" {
+    for ([_][2][]const u8{
+        .{ "TF_STAGE_RANK", "64" },                 .{ "TF_STAGE_RANK", "+1" },
+        .{ "TF_STAGE_WORLD", "1" },                 .{ "TF_STAGE_WORLD", "65" },
+        .{ "TF_STAGE_PEERS", "a:1,b:0" },           .{ "TF_STAGE_PEERS", "a:1,:2" },
+        .{ "TF_STAGE_PEERS", "a:1,b" },             .{ "TF_STAGE_PEERS", "a:1," },
+        .{ "TF_STAGE_PEERS", "a:65536" },           .{ "TF_STAGE_PEERS", "a:+7" },
+        .{ "TF_STAGE_SECRET_FILE", "/tmp/a\x7fb" }, .{ "TF_STAGE_SECRET_FILE", "/tmp/a\tb" },
+        .{ "TF_STAGE_TIMEOUT_S", "0" },             .{ "TF_STAGE_TIMEOUT_S", "+5" },
+        .{ "TF_STAGE_LAYOUT", "0:32;32:64" },       .{ "TF_STAGE_LAYOUT", "0:32,32:" },
+        .{ "TF_STAGE_LAYOUT", "0:-1" },             .{ "TF_STAGE_LAYOUT", "0:4294967296" },
+    }) |c| {
+        try t.expectError(error.InvalidEnvironment, e.parse(c[0], c[1]));
+        const why = (try e.refusal(a, Env{ .name = c[0], .raw = c[1] }, .{ .stage = true })).?;
+        defer a.free(why);
+        try t.expect(std.mem.startsWith(u8, why, c[0]));
+        try t.expect((try e.refusal(a, Env{ .name = c[0], .raw = c[1] }, .{ .cuda = true })) == null);
+    }
+    var peers: [65 * 4]u8 = undefined;
+    for (0..65) |i| @memcpy(peers[4 * i ..][0..4], "a:1,");
+    try t.expectEqual(@as(?u64, 64), try e.parse("TF_STAGE_PEERS", peers[0 .. 64 * 4 - 1]));
+    try t.expectError(error.InvalidEnvironment, e.parse("TF_STAGE_PEERS", peers[0 .. 65 * 4 - 1]));
+}
+
+test "environment: Qwen27 stack rows is a separate strict default-off opt-in" {
+    const name = "TF_Q27_STACK_ROWS";
+    try t.expect(!try e.value(bool, name, null, false));
+    try t.expect(!try e.value(bool, name, "0", false));
+    try t.expect(try e.value(bool, name, "1", false));
+    try t.expectError(error.InvalidEnvironment, e.value(bool, name, "true", false));
+}
+
+test "environment: the CPU engine's settings are refused only by a build that serves the CPU engine" {
+    for ([_][]const u8{ "TF_QWEN35_CPU_THREADS", "TF_QWEN35_CPU_WINDOWS", "TF_QWEN35_CPU_TRACE" }) |name| {
+        const bad = Env{ .name = name, .raw = "typo" };
+        for ([_]e.Flags{ .{ .cuda = true }, .{ .metal = true }, .{ .xpu = true } }) |gpu| try t.expect(try e.refusal(a, bad, gpu) == null);
+        const why = (try e.refusal(a, bad, .{ .cpu = true })).?;
+        defer a.free(why);
+        try t.expect(std.mem.startsWith(u8, why, name));
+    }
 }

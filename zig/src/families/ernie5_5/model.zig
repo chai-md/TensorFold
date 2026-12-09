@@ -11,6 +11,7 @@ const hca_cuda = @import("cuda_hca.zig");
 const index_cuda = @import("cuda_index.zig");
 const head_cuda = @import("cuda_head.zig");
 const route = @import("route.zig");
+const tp = @import("tp");
 
 const DeviceBuffer = cuda.DeviceBuffer;
 const window = index_cuda.window;
@@ -39,8 +40,11 @@ pub const Stream = struct {
 /// The DSA layers' latent rows on a pool's pages (pages.zig).
 pub const Paging = @import("pages.zig").Paging;
 
+/// A drafter's taps: its layers' averaged streams for a call's rows (taps.zig).
+pub const Taps = @import("taps.zig").Taps;
+
 /// A real rank of world 2: it runs its own half and gathers the other's fp32 partials before each sum.
-pub const Peer = struct { lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, rank: usize };
+pub const Peer = struct { comm: tp.Collective, rank: usize };
 
 /// The most rows a verify window feeds at once: DSpark's 7 drafts after the pending token.
 pub const window_rows = 8;
@@ -76,6 +80,8 @@ pub const Model = struct {
     peer: ?Peer = null,
     /// The DSA layers' latent rows on a pool's pages (page); none: each stream's own buffer.
     paging: ?Paging = null,
+    /// A drafter's taps (tap); none: no call writes them.
+    taps: ?Taps = null,
     sk: forward.SplitKernels = undefined,
     sb: forward.SplitBufs = undefined,
     hr: [2]forward.HcaRankBufs = undefined,
@@ -115,8 +121,11 @@ pub const Model = struct {
         var m: Model = .{ .gpa = gpa, .d = d, .s = s, .w = w, .k = k, .plan = plan.build(c), .rows = rows, .store = .{ .positions = positions, .chunk = @intCast(@min(rows, positions)) }, .split = split };
         errdefer m.deinit();
         if (w.layers.len != c.layers) return error.LayersCapped;
+        if (w.half != null and !split) return error.HalfExperts; // a rank's half of the experts runs only its half
         // the router's kernel reads the release's rows, two logits for each of its 512 experts
         if (c.layers > c.moe.dense_layers and c.moe.experts != route.experts) return error.RouteShape;
+        // TFQ v6 experts launch from Kernels.withTfq6's module, its batch room wide enough for a call's picks
+        if (w.tfq6Layers() > 0 and (k.tfq == null or k.tfq.?.moe_batch_slots < rows * c.moe.topk)) return error.Tfq6Kernels;
         const hidden: usize = c.hidden;
         const wide = hidden * c.hc.streams;
         const a = c.hca;
@@ -279,7 +288,12 @@ pub const Model = struct {
     /// The other rank's partial into its slot of `parts` (fp32 [2][count]): an in-place all-gather; none alone.
     fn gather(m: *const Model, parts: u64, count: usize) !void {
         const p = m.peer orelse return;
-        try p.lib.check(p.lib.api.ncclAllGather(parts + p.rank * count * 4, parts, count, .f32, p.comm, m.s.handle), "ncclAllGather");
+        try p.comm.allGather(parts + p.rank * count * 4, parts, count, .f32, m.s.handle);
+    }
+
+    /// After a synchronize: a failure of the peer's collectives so far (the transport's, not the stream's), none alone.
+    pub fn checkPeer(m: *const Model) !void {
+        if (m.peer) |p| try p.comm.check();
     }
 
     /// The DSA layers' latent rows on a pool of `count` pages from here on (streams open after this; none before).
@@ -289,6 +303,14 @@ pub const Model = struct {
         var layers: usize = 0;
         for (m.plan.layers[0..c.layers]) |l| layers += @intFromBool(l.attention == .dsa);
         m.paging = try Paging.init(m.gpa, m.d, layers, (@as(usize, c.mla.kv_lora) + c.mla.rope) * 2, count);
+    }
+
+    /// From here on each call writes `layers`' averaged streams for its rows, in that order (Taps); once a model.
+    pub fn tap(m: *Model, layers: []const u32) !void {
+        if (m.taps) |t| return if (t.same(layers)) {} else error.Tapped;
+        var t = try Taps.init(layers, m.w.config.layers, m.w.config.hidden, 0);
+        t.buf = try m.buf(m.rows * t.rowBytes());
+        m.taps = t;
     }
 
     /// A stream's memory as a pool admits it (pages.layout): fixed at the model's positions, DSA rows on pages.
@@ -398,12 +420,12 @@ pub const Model = struct {
         return b.ptr;
     }
 
-    fn moeKernels(m: *const Model) forward.MoeKernels {
+    pub fn moeKernels(m: *const Model) forward.MoeKernels {
         const k = m.k;
-        return .{ .moe = &k.moe, .glue = &k.glue, .ex = .{ .mxfp4 = &k.mx }, .plan = k.router };
+        return .{ .moe = &k.moe, .glue = &k.glue, .ex = .{ .mxfp4 = &k.mx }, .plan = k.router, .tfq = if (k.tfq) |*t| t else null };
     }
 
-    fn kernels(m: *const Model) forward.Kernels {
+    pub fn kernels(m: *const Model) forward.Kernels {
         const k = m.k;
         return .{ .d = m.d, .lane = &k.lane, .norms = &k.norms, .mla = &k.mla, .attn = &k.attn, .hca = &k.hca, .act = &k.act, .mhc = &k.mhc, .part = m.part };
     }
@@ -443,6 +465,7 @@ pub const Model = struct {
         const p0 = st.len;
         const hidden: usize = c.hidden;
         const wide = hidden * c.hc.streams;
+        if (m.w.half) |r| if (m.peer == null or m.peer.?.rank != r) return error.HalfExperts;
         // cc-defer: the embedding copied a row at a time (layer 0's broadcast fills the streams); a gather kernel later
         for (ids, 0..) |id, r| {
             if (id >= c.vocab) return error.TokenOutOfVocab;
@@ -450,6 +473,7 @@ pub const Model = struct {
         }
         // cc-defer: HCA lists built on the host (one for every HCA layer), so the last call's kernels finish first
         try s.synchronize();
+        try m.checkPeer();
         const width = m.store.width();
         try m.store.lists(p0, n, width, m.tok_host, m.cnt_host);
         const hb_tok = DeviceBuffer{ .d = m.d, .ptr = m.hb.tok, .len = n * width * 4, .borrowed = true };
@@ -537,6 +561,10 @@ pub const Model = struct {
             }
             try forward.mhcPost(k, s, m.mix, m.x, m.res[cur], m.res[1 - cur], n);
             cur = 1 - cur;
+            if (m.taps) |t| if (t.slot(li)) |j| try m.k.dsp.tap(s, m.res[cur], wide * 2, t.buf + j * hidden * 2, t.rowBytes(), n, hidden, c.hc.streams);
+        }
+        if (m.taps) |*t| {
+            t.start, t.rows = .{ p0, n };
         }
         st.len += n;
         if (logit_rows == 0) return;
@@ -551,6 +579,7 @@ pub const Model = struct {
     /// The last fed row's MultiMax logits (a window's: its rows'), after the stream's work.
     pub fn readLogits(m: *Model, out: []f32) !void {
         try m.s.synchronize();
+        try m.checkPeer();
         const v = DeviceBuffer{ .d = m.d, .ptr = m.logits, .len = out.len * 4, .borrowed = true };
         try v.download(0, std.mem.sliceAsBytes(out));
     }

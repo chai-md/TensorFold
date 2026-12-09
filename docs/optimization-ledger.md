@@ -31,6 +31,8 @@ Shared helpers that hold the cross-family parts:
 Flash Next CUDA sampled reductions: one check in top-k and batched verify/draft completions prepared (#2920);
 CUDA candidate bytes, parity and served/speed qualification are pending.
 
+Four B70 ranks share selected Qwen4 FP8 sparse attention indices on long prompt chunks. [#6432](https://github.com/ashhart/TensorFold/pull/6432)
+
 ## The table
 
 Each cell is one of these:
@@ -61,7 +63,7 @@ last two hold the families with only a Metal, HIP or scoring backend.
 | 10. FP4/FP8 decode | yes | yes | yes | no (affine) | yes |
 | 11. Fused proj. | done [#1783] | done¹ | done¹ | done [#1783] | done [#1783] |
 | 12. Add + norm | done H[#2099] | no (bound <1 %) | yes | done¹ | done [#796] |
-| 13. MoE grouped | done [#605] | done [#1351] M[#2784] | done [#864]; paired C experiment (REV25 E1) | no (dense) | done [#558] |
+| 13. MoE grouped | done [#605] | done [#1351] M[#2784] | done [#864]; paired C prompt experiment | no (dense) | done [#558] |
 | 14. CUDA graphs | done¹ | done [#1786] | open [#2279] | done [#1174] | done [#615] |
 | 15. MTP | done [#1562]; dense C done [#3582] | done [#1925] | done [#1585]; wide C done [#2257] | done [#1385] | done [#997] |
 | 16. DFlash(2) | done [#1465] | yes | done C[#979] (prompt taps only), open M[#3152] | done C¹ M[#879] | yes |
@@ -214,7 +216,7 @@ ling `ling` (host package only, no engine yet; CUDA plan in [#850]).
 | 13. MoE grouped | done [#1125] | no (dense) | no (dense) | done¹ |
 | 14. CUDA graphs | no (Metal) | no (scores) | no (Metal) | no (Metal) |
 | 15. MTP | done M[#2464] | no (scores) | no (no head) | done¹ |
-| 16. DFlash(2) | done [#578] | no (scores) | yes | yes |
+| 16. DFlash(2) | done [#578]; X vocabulary sharding prepared (#6386), device gate pending | no (scores) | yes | yes |
 | 17. DSpark | yes | no (scores) | yes | yes |
 | 18. Copy drafts | done¹ | no (scores) | done M¹ | done M¹ |
 | 19. Shared drafts | done [#578]; X plain-cost guard prepared (#6387), context sweep pending | no (scores) | no (no head) | yes |
@@ -299,6 +301,8 @@ apply.
 
 Inkling 2 Mini also has no column. Ordered Metal forward piece commits are prepared with eight visits per piece;
 `TF_INKLING2_COMMIT_VISITS=0` retains one commit. Encoder order is unchanged; device speed is still unmeasured.
+
+The Qwen4 FP8 B70 prefill dispatch computes two Gated DeltaNet value tiles per workgroup. [#6433](https://github.com/ashhart/TensorFold/pull/6433)
 
 ## Rough gain
 
@@ -462,7 +466,7 @@ below; these are estimates for planning a port, not results.
     Flash Next on Metal before tensor units groups a decode window's 4-bit experts from five rows up, each
     (row, expert) pair keeping the per-row kernels' sums ([#2784], plan in [#2764]); its shared rounds do not yet.
 
-    REV25 E1 adds an opt-in GLM CUDA experiment: two paired prompt chunks share one grouped route and 128-pair
+    The paired-expert prompt path adds an opt-in GLM CUDA experiment: two paired prompt chunks share one grouped route and 128-pair
     block-16 NVFP4 items, with separate per-chunk activations and slot rows (`TF_GLM_PAIR_EXPERTS=1`). Each pair
     keeps its own K loop and epilogue; shared prefixes and slot combines retain the original piece and slot order.
     Default-off allocations and the existing 64-pair kernels are unchanged. Device timing and token hashes are not
@@ -515,6 +519,10 @@ below; these are estimates for planning a port, not results.
     16-row default; sampled and shared requests keep the lane core ([#3013](https://github.com/ashhart/TensorFold/issues/3013)).
     Qwen3.5 CUDA mixed-width batches project narrow and wide contexts through their own DFlash2/DSpine head paths
     ([#3460](https://github.com/ashhart/TensorFold/issues/3460)); hardware timing and token-identity receipts are pending.
+
+    XPU Qwen27 can distribute vocabulary projection columns over TP2/TP4 and gather the original logits before
+    unchanged proposal selection (#6386). Host checks cover layout and queue lifetime. B70 byte and scaling receipts
+    are pending; this does not establish Qwen4 causal DFlash2 support.
 
 17. **DSpark drafters.** A drafter that ships with the release (DeepSeek-V4.1's `mtp.i` blocks, MiniMax-M3.1's, Kimi
     K3's) drafts from the target's taps with a confidence schedule. Applies wherever a DSpark drafter exists for the

@@ -8,6 +8,11 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         const Self = @This();
         pub const Stream = L.Stream;
         pub const Snap = @import("snapshot.zig").Snapshot(B);
+        pub const VisionHook = struct {
+            ctx: *anyopaque,
+            encode: *const fn (ctx: *anyopaque, s: *L.Stream, slot_idx: usize) anyerror!E.State.Vision,
+            release: *const fn (ctx: *anyopaque, slot_idx: usize) void,
+        };
         pub const Lane = struct { stream: ?*L.Stream = null, slot: ?*E.Slot = null, filled: usize = 0, handle: u64 = 0, value: ?u32 = null };
         a: std.mem.Allocator,
         e: *E,
@@ -16,6 +21,8 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         next_handle: u64 = 1,
         key: [32]u8,
         mtp_attached: bool = false,
+        vision: ?VisionHook = null,
+        pens: L.penalty_rows.Entries = .{},
         pub fn init(a: std.mem.Allocator, e: *E, d: *D) !Self {
             const lanes = try a.alloc(Lane, e.o.streams);
             @memset(lanes, .{});
@@ -25,6 +32,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             return .{ .a = a, .e = e, .d = d, .lanes = lanes, .key = h.finalResult() };
         }
         pub fn deinitDrained(l: *Self) void {
+            l.pens.deinit(l.a);
             l.a.free(l.lanes);
             l.* = undefined;
         }
@@ -32,7 +40,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             return .{ .exact_width = @intCast(l.e.o.window), .hidden_rows = true, .batch_rows = @intCast(l.e.plan.rows), .max_streams = @intCast(l.lanes.len), .streams_exact = true, .copy_drafts = true };
         }
         pub fn backend(l: *Self) be.Backend {
-            return .{ .ptr = l, .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true, .prepare_features = prepareFeatures, .features = features } };
+            return .{ .ptr = l, .penalties = @hasDecl(D, "penalize"), .vtable = &.{ .prefill = prefill, .prefill_step = step, .cancel_prefill = cancelPrefill, .first = first, .first_masked = firstMasked, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true, .prepare_features = prepareFeatures, .features = features } };
         }
         /// The one tap a drafter may read: the final hyper-connection streams, past the last layer.
         pub fn finalTap(l: *const Self) u32 {
@@ -70,13 +78,21 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         pub fn acquire(l: *Self, s: *L.Stream) !*Lane {
             if (!l.e.healthy()) return error.Qwen4EngineFailed;
             if (s.prompt_len == 0 or s.prompt_len > l.e.o.capacity or s.max_new > l.e.o.capacity - s.prompt_len) return error.Qwen4Context;
-            if (s.images.len > 0 or s.embedding != null) return error.Qwen4TextOnly;
+            if ((s.images.len > 0 and l.vision == null) or s.embedding != null) return error.Qwen4TextOnly;
             if (s.logprobs != null or s.prompt_logprobs != null) return error.Qwen4LogprobsUnsupported;
             for (s.prompt()) |token| if (token >= l.e.c.vocab) return error.TokenOutOfRange;
             for (l.lanes) |*lane| if (lane.stream == null) {
                 const slot = try l.e.lease();
+                const slot_idx = (@intFromPtr(slot) - @intFromPtr(l.e.slots.ptr)) / @sizeOf(E.Slot);
+                if (s.images.len > 0) {
+                    const vh = l.vision.?;
+                    slot.state.vision = vh.encode(vh.ctx, s, slot_idx) catch |err| {
+                        l.e.release(slot) catch {};
+                        return err;
+                    };
+                }
                 lane.* = .{ .stream = s, .slot = slot };
-                if (s.reuse.saved) |ptr| {
+                if (s.images.len == 0) if (s.reuse.saved) |ptr| {
                     const snap: *Snap = @ptrCast(@alignCast(ptr));
                     l.restore(lane, snap) catch |err| {
                         if (!l.e.healthy()) return err;
@@ -85,7 +101,7 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                         try slot.state.reset();
                         slot.has_logits = false;
                     };
-                }
+                };
                 lane.filled = slot.state.pos;
                 s.cached = @intCast(lane.filled);
                 // Target snapshots carry no MTP rows; this reply uses the same target's plain decoder.
@@ -124,13 +140,17 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 s.keepInterruptedPrefill(@intCast(lane.filled));
                 return error.Cancelled;
             }
+            if (s.yields()) {
+                s.keepInterruptedPrefill(@intCast(lane.filled));
+                return error.Yielded;
+            }
             if (lane.filled == s.prompt_len) return true;
             var end = @min(s.prompt_len, lane.filled + l.e.o.window);
             for (s.chunks) |cut| if (cut > lane.filled) {
                 end = @min(end, cut);
                 break;
             };
-            for (s.reuse.marks) |cut| if (cut > lane.filled) {
+            if (s.images.len == 0) for (s.reuse.marks) |cut| if (cut > lane.filled) {
                 end = @min(end, cut);
                 break;
             };
@@ -190,6 +210,9 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             try l.e.gpu.submit();
             return handle;
         }
+        fn isGreedy(sampling: ?L.Sampling) bool {
+            return if (sampling) |s| s.temperature == 0 else true;
+        }
         fn queue(p: *anyopaque, s: *L.Stream, feed: be.Feed, pos: u64) !u64 {
             const l = self(p);
             const lane = try l.find(s);
@@ -201,11 +224,24 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             var problem: cfg.Problem = .{};
             if (pos != lane.slot.?.state.pos + 1) return error.Qwen4DrawPosition;
             const handle = try l.allocateHandle(lane);
+            if (comptime @hasDecl(D, "penalize")) {
+                l.pens.clear();
+                try l.pens.stageOne(l.a, s, lane.slot.?.state.pos, value, 0);
+            }
+            if (comptime @hasField(D, "output")) {
+                if (isGreedy(lane.stream.?.sampling) and l.pens.len() == 0 and l.e.canFusedArgmax()) {
+                    try @import("draw_inputs.zig").check(l.e.c.vocab, &.{pos}, lane.stream.?.sampling, &.{});
+                    try l.e.forwardGreedy(&.{.{ .state = &lane.slot.?.state, .tokens = &tokens }}, l.d.output, l.outputOffset(lane), &problem);
+                    try l.e.keep(lane.slot.?, 1);
+                    return handle;
+                }
+            }
             const Draw = struct {
                 l: *Self,
                 lane: *Lane,
                 position: u64,
                 pub fn encode(c: @This(), _: *E.Gpu, x: E.Tensor, _: []const E.Segment) !void {
+                    if (comptime @hasDecl(D, "penalize")) if (c.l.pens.len() > 0) try c.l.d.penalize(x, &c.l.pens);
                     try c.l.d.draw(x, c.l.outputOffset(c.lane), &.{c.position}, c.lane.stream.?.sampling, &.{});
                 }
             };
@@ -256,10 +292,19 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
                 segments[i] = .{ .state = &lane.slot.?.state, .tokens = tokens[count..][0..n] };
                 count += n;
             }
+            if (comptime @hasDecl(D, "penalize")) {
+                l.pens.clear();
+                var pen_off: usize = 0;
+                for (windows) |w| {
+                    try l.pens.stageWindow(l.a, w, w.tokens, pen_off);
+                    pen_off += w.rows();
+                }
+            }
             const Draw = struct {
                 l: *Self,
                 windows: []const be.Window,
                 pub fn encode(c: @This(), _: *E.Gpu, x: E.Tensor, _: []const E.Segment) !void {
+                    if (comptime @hasDecl(D, "penalize")) if (c.l.pens.len() > 0) try c.l.d.penalize(x, &c.l.pens);
                     var off: usize = 0;
                     for (c.windows) |w| {
                         try c.l.d.draw(try x.subRows(off, w.rows()), off * 4, w.positions, w.stream.sampling, w.masks);
@@ -270,7 +315,23 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
             // A lone fully accepted window needs no keep callback; settle it before reusing its saved row frames.
             for (segments[0..windows.len]) |seg| if (seg.state.phase == .verified) try l.e.keep((try l.e.slotOf(seg.state)), seg.state.rows);
             var problem: cfg.Problem = .{};
-            try l.e.forwardMode(segments[0..windows.len], true, Draw{ .l = l, .windows = windows }, &problem);
+            var used_fused = false;
+            if (comptime @hasField(D, "output")) {
+                var all_greedy = l.e.canFusedArgmax() and l.pens.len() == 0;
+                if (all_greedy) {
+                    for (windows) |w| {
+                        if (!isGreedy(w.stream.sampling) or w.masks.len != 0) {
+                            all_greedy = false;
+                            break;
+                        }
+                    }
+                }
+                if (all_greedy) {
+                    try l.e.forwardGreedy(segments[0..windows.len], l.d.output, 0, &problem);
+                    used_fused = true;
+                }
+            }
+            if (!used_fused) try l.e.forwardMode(segments[0..windows.len], true, Draw{ .l = l, .windows = windows }, &problem);
             var sampled: [128]u32 = undefined;
             l.d.read(0, sampled[0..count]) catch |err| {
                 l.e.fail();
@@ -299,9 +360,12 @@ pub fn Adapter(comptime E: type, comptime D: type, comptime L: type) type {
         fn release(p: *anyopaque, s: *L.Stream) void {
             const l = self(p);
             const lane = l.find(s) catch return;
-            l.e.release(lane.slot.?) catch {
+            const slot = lane.slot.?;
+            const slot_idx = (@intFromPtr(slot) - @intFromPtr(l.e.slots.ptr)) / @sizeOf(E.Slot);
+            l.e.release(slot) catch {
                 l.e.fail();
             };
+            if (l.vision) |vh| vh.release(vh.ctx, slot_idx);
             lane.* = .{};
         }
     };

@@ -2,6 +2,10 @@
 const std = @import("std");
 
 pub const startup_receipt = @import("profile").startup_receipt;
+pub const bf16_round = @import("bf16_round");
+pub const tokenizer = struct {
+    pub const eos = @import("checkpoint_eos");
+};
 pub const benchmark_group = @import("core/benchmark_group.zig");
 pub const chunked_write = @import("core/chunked_write.zig");
 pub const safetensors = @import("core/safetensors.zig");
@@ -44,6 +48,7 @@ pub const picture = @import("core/picture/picture.zig");
 pub const audio = @import("core/audio.zig");
 pub const mel = @import("core/mel.zig");
 pub const ids_json = @import("core/ids_json.zig");
+pub const resource_limits = @import("resource_limits");
 pub const lanes = @import("lanes");
 pub const explain = @import("core/explain.zig");
 pub const pipeline_registry = @import("core/pipeline_registry.zig");
@@ -55,6 +60,8 @@ pub const inkling2_dspark_host = @import("families/inkling2/metal/dspark_kernels
 pub const inkling2_dflash2_host = @import("families/inkling2/metal/dflash2_kernels.zig");
 pub const segments = @import("core/segments.zig");
 pub const prompt_tail = @import("core/prompt_tail.zig");
+/// A lane host's stall sentinel (--stall-seconds): the server reaches it as core.stall_timeout here too.
+pub const stall_timeout = @import("core/stall_timeout.zig");
 pub const row_projection = @import("core/row_projection.zig");
 pub const frags = @import("core/frags.zig");
 pub const rope_yarn = @import("core/rope_yarn.zig");
@@ -63,8 +70,11 @@ pub const moe_route = @import("core/moe_route.zig");
 /// The checkpoint formats (MLX affine and its fp64 reader for the device checks, exact widen).
 pub const quant = @import("core/quant/quant.zig");
 pub const exl3_format = @import("core/exl3_format.zig");
+pub const exl3_ngram = @import("core/exl3_ngram.zig");
 pub const exl3_load = @import("core/exl3_load.zig");
 pub const exl3_projection = @import("core/exl3_projection.zig");
+pub const exl3_nax = @import("core/exl3_nax.zig");
+pub const exl3_quant = @import("exl3_quant");
 pub const exl3_projection_row_ref = exl3_projection.row_ref;
 pub const exl3_projection_decode = exl3_projection.decoder;
 pub const exlr8 = @import("core/exlr8.zig");
@@ -109,8 +119,10 @@ pub const qwen35_stages = @import("families/qwen3_5/stages.zig");
 pub const gemma4 = @import("families/gemma4/gemma4.zig");
 pub const step5 = @import("families/step5/step5.zig");
 pub const spark25_metal = @import("families/spark25/metal.zig");
+pub const dory_metal = @import("families/dory/metal.zig");
 pub const minimax_m3 = @import("families/minimax_m3/minimax_m3.zig");
 pub const hy4_flash = @import("families/hy4_flash/serve_metal.zig");
+pub const mistral_contrastive = @import("families/mistral_contrastive/mistral_contrastive.zig");
 pub const hy4_contract = @import("families/hy4_flash/contract_exports.zig");
 pub const qwen3_metal = @import("families/qwen3/metal/metal.zig");
 pub const llama = @import("families/llama/llama.zig");
@@ -144,6 +156,7 @@ test {
     _ = @import("families/flashnext/dense.zig"); // The core projection adapter keeps format, cuts and tiles.
     _ = @import("families/flashnext/marks.zig"); // a call's marks
     _ = @import("families/flashnext/think.zig"); // a thinking budget's close on the host
+    _ = @import("families/flashnext/tree.zig"); // a tree feed's guesses, which become window ids
     _ = @import("families/flashnext/backend.zig"); // shared-session family tests
     _ = @import("families/flashnext/lone_stream.zig"); // the first commit can relocate the prompt
     _ = @import("families/flashnext/slots.zig"); // sized shared sessions: the list, a stream's session, when it grows
@@ -156,6 +169,7 @@ test {
     _ = @import("families/qwen3_5/backend.zig");
     _ = @import("families/step5/step5.zig");
     _ = @import("families/spark25/metal.zig");
+    _ = @import("families/dory/metal.zig");
     _ = @import("families/minimax_m3/minimax_m3.zig");
     _ = @import("families/llama/llama.zig");
     _ = qwen3_metal;
@@ -234,6 +248,7 @@ pub const metal_penalties = @import("families/flashnext/penalties.zig");
 
 pub const tfq5_metal = @import("core/tfq5_metal.zig");
 pub const tfq5_metal_store = @import("core/tfq5_metal_store.zig");
+pub const workspace_manifest = @import("core/workspace_manifest.zig");
 
 pub const tfq6_format = @import("tfq3_format").tfq6;
 pub const tfq6_moe_layout = @import("tfq3_format").tfq6_moe_layout;

@@ -105,23 +105,48 @@ test "openFlashNext refuses unsupported 35B options and over-trained context bef
             try std.testing.expect(why.len > 0);
             try std.testing.expect(std.mem.indexOf(u8, why, "FileNotFound") == null);
         }
-        // Bare-text 4-bit refuses FSR options with --vision on both shared and single-lane paths before load.
-        if (fi == 0) {
-            const fsr_cases = [_]struct { opts: @import("engine_api").Open, flag: []const u8 }{
-                .{ .opts = .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .ple_on_ssd = true }, .flag = "--ple-on-ssd" },
-                .{ .opts = .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .ssd_experts_gib = 8.0 }, .flag = "--ssd-experts" },
-                .{ .opts = .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .fsr_trace = "route.jsonl" }, .flag = "--fsr-route-trace" },
-                .{ .opts = .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .ple_on_ssd = true, .lanes = 1, .lanes_fixed = true }, .flag = "--ple-on-ssd" },
-                .{ .opts = .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .ssd_experts_gib = 8.0, .lanes = 1, .lanes_fixed = true }, .flag = "--ssd-experts" },
-                .{ .opts = .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .fsr_trace = "route.jsonl", .lanes = 1, .lanes_fixed = true }, .flag = "--fsr-route-trace" },
+        // Both 35B layouts admit --ple-on-ssd past admission while refusing --ssd-experts and --fsr-route-trace.
+        const ple_cases = [_]@import("engine_api").Open{
+            .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .ple_on_ssd = true },
+            .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .ple_on_ssd = true, .lanes = 1, .lanes_fixed = true },
+        };
+        for (ple_cases) |opts| {
+            var why: []const u8 = "";
+            const opened = try openFlashNext(arena.allocator(), a, io, opts, &why);
+            try std.testing.expect(opened == null);
+            try std.testing.expect(std.mem.indexOf(u8, why, "FileNotFound") != null);
+            try std.testing.expect(std.mem.indexOf(u8, why, "bare text tensor layout") == null);
+            try std.testing.expect(std.mem.indexOf(u8, why, "BareTextPleOnSsdUnsupported") == null);
+            try std.testing.expect(std.mem.indexOf(u8, why, "--ple-on-ssd") == null);
+        }
+        const fsr_refusals = [_]struct { opts: @import("engine_api").Open, flag: []const u8 }{
+            .{ .opts = .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .ssd_experts_gib = 8.0 }, .flag = "--ssd-experts" },
+            .{ .opts = .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .fsr_trace = "route.jsonl" }, .flag = "--fsr-route-trace" },
+            .{ .opts = .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .ssd_experts_gib = 8.0, .lanes = 1, .lanes_fixed = true }, .flag = "--ssd-experts" },
+            .{ .opts = .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .fsr_trace = "route.jsonl", .lanes = 1, .lanes_fixed = true }, .flag = "--fsr-route-trace" },
+        };
+        const reason = if (fi == 0) "bare text tensor layout" else "Qwen4-35B-A3B";
+        for (fsr_refusals) |fc| {
+            var why: []const u8 = "";
+            const opened = try openFlashNext(arena.allocator(), a, io, fc.opts, &why);
+            try std.testing.expect(opened == null);
+            try std.testing.expect(std.mem.indexOf(u8, why, "FileNotFound") == null);
+            try std.testing.expect(std.mem.indexOf(u8, why, fc.flag) != null);
+            try std.testing.expect(std.mem.indexOf(u8, why, reason) != null);
+        }
+        if (fi == 1) {
+            const combined = [_]struct { opts: @import("engine_api").Open, needle: []const u8 }{
+                .{ .opts = .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .ple_on_ssd = true, .ssd_experts_gib = 8.0 }, .needle = "--ssd-experts" },
+                .{ .opts = .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .ple_on_ssd = true, .fsr_trace = "route.jsonl" }, .needle = "--fsr-route-trace" },
+                .{ .opts = .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .ple_on_ssd = true, .speed_up = "peer.json" }, .needle = "--speed-up" },
+                .{ .opts = .{ .dir = dir, .model_type = "qwen4_exp", .vision = .{}, .ple_on_ssd = true, .mtp_drafts = 2 }, .needle = "--mtp-drafts" },
             };
-            for (fsr_cases) |fc| {
+            for (combined) |cc| {
                 var why: []const u8 = "";
-                const opened = try openFlashNext(arena.allocator(), a, io, fc.opts, &why);
+                const opened = try openFlashNext(arena.allocator(), a, io, cc.opts, &why);
                 try std.testing.expect(opened == null);
                 try std.testing.expect(std.mem.indexOf(u8, why, "FileNotFound") == null);
-                try std.testing.expect(std.mem.indexOf(u8, why, fc.flag) != null);
-                try std.testing.expect(std.mem.indexOf(u8, why, "bare text tensor layout") != null);
+                try std.testing.expect(std.mem.indexOf(u8, why, cc.needle) != null);
             }
         }
     }
@@ -162,4 +187,46 @@ test "openFlashNext refuses a 35B vision out_hidden_size mismatch before weight 
             try std.testing.expect(std.mem.indexOf(u8, why, "--vision:") != null);
         }
     }
+}
+
+test "Metal capabilities: open refuses unsupported --variant, --drafter and --vision before load" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    for ([_][]const u8{ "spark2_5", "nemotron_h" }) |t| {
+        var why: []const u8 = "";
+        try std.testing.expect((try open(a, std.testing.allocator, io, .{ .dir = "missing", .model_type = t, .variant = "v1" }, &why)) == null);
+        try std.testing.expectEqualStrings("--variant selects an EXLR8 manifest; this family has no native variant selector", why);
+    }
+    for ([_][]const u8{ "nemotron_h", "spark2_5", "sensenova_loop", "inkling2" }) |t| {
+        var why: []const u8 = "";
+        try std.testing.expect((try open(a, std.testing.allocator, io, .{ .dir = "missing", .model_type = t, .drafter = "d" }, &why)) == null);
+        try std.testing.expectStringStartsWith(why, "--drafter is supported for ");
+    }
+    for ([_][]const u8{ "spark2_5", "llama", "nemotron_h", "glm_moe_dsa" }) |t| {
+        var why: []const u8 = "";
+        try std.testing.expect((try open(a, std.testing.allocator, io, .{ .dir = "missing", .model_type = t, .vision = .{} }, &why)) == null);
+        try std.testing.expectStringEndsWith(why, try std.fmt.allocPrint(a, ", not {s} checkpoints", .{t}));
+    }
+    for ([_]struct { t: []const u8, name: []const u8 }{
+        .{ .t = "spark2_5", .name = "Spark-X2.6" },
+        .{ .t = "ricursive", .name = "Ripple" },
+        .{ .t = "nemotron_h_puzzle", .name = "Nemotron 3.5 Bolt" },
+    }) |c| {
+        var why: []const u8 = "";
+        try std.testing.expect((try open(a, std.testing.allocator, io, .{ .dir = "missing", .model_type = c.t, .speed_up = "pair.json" }, &why)) == null);
+        try std.testing.expectStringEndsWith(why, try std.fmt.allocPrint(a, ": serve {s} without it", .{c.name}));
+    }
+    for ([_]struct { t: []const u8, name: []const u8 }{
+        .{ .t = "glm_moe_dsa", .name = "GLM-5.3 (EXLR8)" },
+        .{ .t = "flint", .name = "Flint" },
+    }) |c| {
+        var why: []const u8 = "";
+        try std.testing.expect((try open(a, std.testing.allocator, io, .{ .dir = "missing", .model_type = c.t, .learn = "/l" }, &why)) == null);
+        try std.testing.expectStringEndsWith(why, try std.fmt.allocPrint(a, ": serve {s} without --learn, --learn-dir or --learn-gib", .{c.name}));
+    }
+    var why: []const u8 = "";
+    try std.testing.expect((try open(a, std.testing.allocator, io, .{ .dir = "missing", .model_type = "qwen4_exp", .recall = true }, &why)) == null);
+    try std.testing.expectStringStartsWith(why, "--recall drafts from a record in the lane engine's rounds;");
 }

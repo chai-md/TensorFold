@@ -10,6 +10,7 @@ const P = struct {
     const Self = @This();
     pub const Engine = F.engine.Engine(G);
     pub const Drawer = F.metal_draw.Drawer(M, L, B);
+    pub const Vision = if (@hasDecl(@import("tensorfold"), "qwen_vl_tower")) @import("qwen4_vision.zig").Vision else void;
     pub const DraftKernels = F.metal_dflash2_kernels.Kernels(M, @import("tensorfold").draft_ops, @import("tensorfold").bf16_topk_gpu);
     pub fn draftKernelBytes() usize {
         return F.metal_dflash2_kernels.device_bytes;
@@ -27,7 +28,14 @@ const P = struct {
         p.a = a;
         const device = try M.Device.init();
         errdefer device.deinit();
-        const queue = try device.queue();
+        const want_m4 = try @import("sys").environment.read(bool, "TF_METAL4", false);
+        const queue = if (want_m4) blk: {
+            if (device.queue4()) |q| {
+                std.log.info("qwen4 metal: Metal 4 command queue", .{});
+                break :blk q;
+            } else |_| {}
+            break :blk try device.queue();
+        } else try device.queue();
         p.commands = M.CommandSession.init(a, queue);
         p.storage = .{ .device = device, .queue = queue, .commands = &p.commands };
         return p;
@@ -60,6 +68,12 @@ const P = struct {
     pub fn drawer(p: *Self, a: std.mem.Allocator, vocab: usize, rows: usize, streams: usize) !Drawer {
         return Drawer.load(a, &p.storage, vocab, rows, streams);
     }
+    pub fn visionBytes(_: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, hidden: usize, slots: usize, vo: Api.VisionOpen, prob: *F.Problem) !u64 {
+        return Vision.planBytes(a, io, dir, hidden, slots, vo, prob);
+    }
+    pub fn openVision(p: *Self, a: std.mem.Allocator, io: std.Io, dir: []const u8, hidden: usize, slots: usize, vo: Api.VisionOpen, prob: *F.Problem) !*Vision {
+        return Vision.open(a, io, p.storage.device, p.storage.queue, dir, hidden, slots, vo, prob);
+    }
     pub fn healthy(_: *const Self) bool {
         return true;
     }
@@ -72,6 +86,17 @@ const P = struct {
     }
 };
 pub const Native = F.native_host.Host(P, Api, L);
+/// Returns true when `dir` is a Qwen4 MoE (`qwen4_moe`/`qwen4_moe_text`) checkpoint in BF16 or EXL3 format.
+pub fn ownsQwen4Moe(a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
+    const path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return false;
+    defer a.free(path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 24)) catch return false;
+    defer a.free(bytes);
+    var p: F.Problem = .{};
+    var c = F.config.parse(a, bytes, &p) catch return false;
+    defer c.deinit();
+    return c.experts > 0 and (c.quant.mode == .bf16 or c.quant.mode == .exl3);
+}
 /// TF_PLE_READAHEAD: 0 keeps PLE rows' pages unadvised; the startup check refuses any text but 0 or 1.
 fn pleReadahead() bool {
     return @import("sys").environment.read(bool, "TF_PLE_READAHEAD", true) catch true;
@@ -85,7 +110,7 @@ pub fn open(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, o: Api.Ope
         problem.* = why;
         return null;
     }
-    if (F.native_host.refusal(o)) |why| {
+    if (F.native_host.refusalFor(o, .metal)) |why| {
         problem.* = why;
         return null;
     }
@@ -105,4 +130,13 @@ test "Qwen4 DFlash2 Metal startup declares the kernel hook and keeps mutually ex
     try std.testing.expect(@hasDecl(P, "draftKernels"));
     try std.testing.expect(F.native_host.refusal(Api.Open{ .model_type = "qwen4", .dir = "synthetic", .drafter = "synthetic-draft" }) == null);
     try std.testing.expect(std.mem.indexOf(u8, F.native_host.refusal(Api.Open{ .model_type = "qwen4", .dir = "synthetic", .drafter = "synthetic-draft", .mtp_drafts = 1 }).?, "--drafter and --mtp-drafts") != null);
+}
+
+test "Qwen4 Metal vision startup declares Vision hooks and admits --vision on Metal only" {
+    try std.testing.expect(@hasDecl(P, "Vision"));
+    try std.testing.expect(@hasDecl(P, "visionBytes"));
+    try std.testing.expect(@hasDecl(P, "openVision"));
+    const with_vis: Api.Open = .{ .model_type = "qwen4_moe", .dir = "synthetic", .vision = .{ .image_tokens = 1024, .max_images = 4 } };
+    try std.testing.expect(F.native_host.refusalFor(with_vis, .metal) == null);
+    try std.testing.expect(F.native_host.refusalFor(with_vis, .cuda) != null);
 }

@@ -24,7 +24,7 @@ pub const Kernels = struct {
     hca: *const hca_cuda.Hca,
     part: u64,
 
-    fn mm(k: Kernels, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, out: cuda.qmmf.Out) !void {
+    pub fn mm(k: Kernels, s: cuda.Stream, x: u64, ldx: usize, m: usize, w: cuda.qmmf.Weight, y: u64, out: cuda.qmmf.Out) !void {
         try k.lane.matmulOut(s, x, ldx, m, w, y, out, k.part);
     }
 
@@ -115,6 +115,12 @@ pub fn hcaShared(k: Kernels, s: cuda.Stream, c: *const Config, w: *const weights
 
 /// An HCA block over h (bf16 [n][hidden]) into out (bf16 [n][hidden]), the stream's store and st updated by position.
 pub fn hcaAttention(k: Kernels, s: cuda.Stream, c: *const Config, w: *const weights.Hca, store: state.Store, b: HcaBufs, h: u64, out: u64, p0: u64, n: usize, l: Lists) !void {
+    try hcaShared(k, s, c, w, store, b, h, p0, n);
+    try hcaAttend(k, s, c, w, b, out, n, l);
+}
+
+/// After the shared rows (qrn): q, the attention over each row's list of the store's keys, then the output side.
+pub fn hcaAttend(k: Kernels, s: cuda.Stream, c: *const Config, w: *const weights.Hca, b: HcaBufs, out: u64, n: usize, l: Lists) !void {
     const a = c.hca;
     const hidden: usize = c.hidden;
     const hd: usize = a.head_dim;
@@ -123,7 +129,6 @@ pub fn hcaAttention(k: Kernels, s: cuda.Stream, c: *const Config, w: *const weig
     const groups: usize = a.o_groups;
     const ol: usize = a.o_lora;
     const eps: f32 = @floatCast(c.eps);
-    try hcaShared(k, s, c, w, store, b, h, p0, n);
     try k.mm(s, b.qrn, ql, n, w.q_up, b.q, .bf16);
     // q: each head's weightless RMSNorm (bf16), then its dims 448 .. 511 turned at its position (bf16 again)
     try k.norms.rms(s, b.q, .bf16, null, b.qn, .bf16, n * heads, hd, eps);
@@ -425,8 +430,8 @@ pub fn denseRank(k: Kernels, s: cuda.Stream, c: *const Config, w: *const weights
     try k.mm(s, r.a, half, n, w.down[i], sp.halves + i * n * hidden * 4, .f32);
 }
 
-/// The latent MoE's modules: the routers' picks, the experts' plan and MXFP4 kernels, moe_glue's combine.
-pub const MoeKernels = struct { moe: *const moe_cuda.Moe, glue: *const cuda.moe_glue.MoeGlue, ex: cuda.experts.Grouped, plan: cuda.grouped.Router };
+/// The latent MoE's modules: the routers' picks, the experts' plan and MXFP4 kernels, moe_glue's combine, TFQ v6's.
+pub const MoeKernels = struct { moe: *const moe_cuda.Moe, glue: *const cuda.moe_glue.MoeGlue, ex: cuda.experts.Grouped, plan: cuda.grouped.Router, tfq: ?*const cuda.tfq6.Kernels = null };
 
 /// An MoE call's device rows for n rows (n x topk pairs), and host room for the picks.
 pub const MoeBufs = struct {
@@ -461,9 +466,16 @@ pub fn moeShared(k: Kernels, x: MoeKernels, s: cuda.Stream, c: *const Config, w:
     try k.mm(s, h, hidden, n, w.fc1, b.lat, .bf16);
 }
 
-/// The pairs' experts in `view` from `picks` (ids outside it skipped): SiTU's up and the fp32 down into b.y.
-fn routed(x: MoeKernels, s: cuda.Stream, c: *const Config, view: cuda.experts.Layer, picks: u64, b: MoeBufs, n: usize) !void {
+/// The pairs' experts [first, first + count) from `picks` (others skipped): SiTU's up and the fp32 down into b.y.
+fn routed(x: MoeKernels, s: cuda.Stream, c: *const Config, w: *const weights.Moe, first: usize, count: usize, picks: u64, b: MoeBufs, n: usize) !void {
     const pairs = n * c.moe.topk;
+    if (w.tfq6Part(first, count)) |l| {
+        // TFQ v6's SiTU is its softcap mode: the same terms on bf16 g and u; the activations bf16 between, as MXFP4's
+        const t = x.tfq orelse return error.NoTfq6Kernels;
+        const m = c.moe;
+        return cuda.tfq6.moe_rt.launchMoe(t, s, l, b.lat, m.latent, picks, m.topk, b.y, m.topk, n, m.topk, .swiglu_softcap, @floatCast(c.situ_beta), @floatCast(c.situ_linear_beta), false, true, .{ .ptr = b.up, .elements = pairs * @as(usize, m.inter), .fp32 = false });
+    }
+    const view = w.view(c, first, count);
     const tile = cuda.experts.promptTile(.mxfp4);
     const items = cuda.grouped.maxItems(pairs, view.experts, tile);
     try x.plan.route(s, picks, pairs, view.experts, tile, b.plan);
@@ -481,7 +493,7 @@ pub fn moeFfn(k: Kernels, x: MoeKernels, s: cuda.Stream, c: *const Config, w: *c
     const pairs = n * m.topk;
     const own = m.experts / 2;
     try moeShared(k, x, s, c, w, b, h, n);
-    try routed(x, s, c, w.view(c, 0, m.experts), b.ids, b, n);
+    try routed(x, s, c, w, 0, m.experts, b.ids, b, n);
     // cc-defer: the owners' weights masked on the host from the picks read back; a device mask before serving
     try s.synchronize();
     try borrowed(k, b.ids, pairs * 4).download(0, std.mem.sliceAsBytes(b.ids_host[0..pairs]));
@@ -515,7 +527,7 @@ pub fn moeRank(k: Kernels, x: MoeKernels, s: cuda.Stream, c: *const Config, w: *
     for (b.ids_host[0..pairs]) |*e| e.* = if (e.* >= first and e.* < first + own) e.* - first else -1;
     try borrowed(k, b.own, pairs * 4).upload(0, std.mem.sliceAsBytes(b.ids_host[0..pairs]));
     try borrowed(k, b.y, pairs * m.latent * 4).fill8(0, s.handle);
-    try routed(x, s, c, w.view(c, i * (m.experts / 2), m.experts / 2), b.own, b, n);
+    try routed(x, s, c, w, i * (m.experts / 2), m.experts / 2, b.own, b, n);
     try x.glue.combine(s, b.y, .f32, b.wts, b.halves + i * n * m.latent * 4, .f32, n, m.topk, m.latent);
 }
 

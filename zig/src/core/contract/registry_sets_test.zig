@@ -10,6 +10,13 @@ const setFor = registry.setFor;
 const usageFor = registry.usageFor;
 const CudaRecord = registry.CudaRecord;
 
+test "unmeasured CUDA records cannot pass a compiled resource check" {
+    for (registry.cuda_pending) |r| {
+        if (!std.meta.eql(registry.none, r.usage)) continue;
+        try std.testing.expectEqual(limits.sms.len, try checkCuda(std.testing.allocator, &.{r}, true));
+    }
+}
+
 fn named(name: []const u8) ?CudaRecord {
     for (registry.all_cuda) |r| if (std.mem.eql(u8, r.launch.name, name)) return r;
     return null;
@@ -40,7 +47,8 @@ test "a compiler's records: its own set, else the newest below it, else 13.0's" 
         .{ .{ .major = 13, .minor = 2 }, .{ .major = 13, .minor = 2 }, 121, 43 },
         .{ .{ .major = 13, .minor = 3 }, .{ .major = 13, .minor = 3 }, 122, 43 },
         .{ .{ .major = 13, .minor = 4 }, .{ .major = 13, .minor = 4 }, 122, 43 },
-        .{ .{ .major = 14, .minor = 0 }, .{ .major = 13, .minor = 4 }, 122, 43 },
+        .{ .{ .major = 13, .minor = 5 }, .{ .major = 13, .minor = 5 }, 122, 43 },
+        .{ .{ .major = 14, .minor = 0 }, .{ .major = 13, .minor = 5 }, 122, 43 },
     };
     for (cases) |c| {
         try std.testing.expectEqual(c[1], setFor(c[0]));

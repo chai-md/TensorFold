@@ -12,13 +12,14 @@ pub fn Engine(comptime G: type) type {
     const Placed = @import("device_weights.zig").Placed(B);
     const Model = @import("model.zig").Model(B);
     const Scratch = @import("arena.zig").Arena(B);
-    const State = @import("state.zig").State(B);
-    const Batch = @import("batch_state.zig").Batch(State);
+    const State_ = @import("state.zig").State(B);
+    const Batch = @import("batch_state.zig").Batch(State_);
     const LoopWeights = loop_w.DeviceWeights(B);
     return struct {
         const Self = @This();
         pub const Storage = B;
         pub const Gpu = G;
+        pub const State = State_;
         pub const Segment = Batch.Segment;
         pub const Tensor = Scratch.Tensor;
         pub const LoopRuntime = struct {
@@ -119,7 +120,8 @@ pub fn Engine(comptime G: type) type {
                 break :blk .{ .adapter = adp, .schedule = schedule, .layout = layout, .num_passes = num_passes, .weight_bytes = w_bytes, .scratch_bytes = s_bytes };
             } else null;
 
-            const use_tfp6 = if (@hasDecl(G, "usesTfp6")) e.c.experts > 0 and G.usesTfp6(a, io, dir) else false;
+            const use_exl3 = e.c.quant.mode == .exl3;
+            const use_tfp6 = if (@hasDecl(G, "usesTfp6")) !use_exl3 and e.c.experts > 0 and G.usesTfp6(a, io, dir) else false;
             // A named packed shard must fail before opening the dense checkpoint.
             const packed_expert_bytes: ?usize = if (use_tfp6) blk: {
                 if (!@hasDecl(G, "tfp6Bytes")) return error.Qwen4RoutedLayer;
@@ -128,17 +130,27 @@ pub fn Engine(comptime G: type) type {
             e.reader = try @import("reader.zig").Reader.openLayout(a, io, dir, &e.c, if (use_tfp6) .tfp6 else .safetensors, p);
             e.stage = .reader;
             if (o.embedding_residency != .auto and G.kind != .cuda) return p.reject("--embedding-residency: explicit Qwen4 placement requires CUDA");
+            if (comptime (G.kind == .metal and @hasDecl(G, "has_ane") and G.has_ane)) {
+                e.o.ane_columns = try @import("ane_policy.zig").columns((@import("sys").environment.Process{}).get("TF_ANE_COLUMNS"), e.c.intermediate);
+            }
             const placement = try Placed.measureFor(a, &e.reader, &e.c, o.embedding_residency, p);
             const bytes = placement.device;
             // EXLR8 routed experts come only through the core interface, after every other tensor is admitted.
-            const exlr8 = packed_expert_bytes == null and e.c.experts > 0 and @import("exlr8_release.zig").is(io, dir);
+            const exlr8 = !use_exl3 and packed_expert_bytes == null and e.c.experts > 0 and @import("exlr8_release.zig").is(io, dir);
             var units: ?@import("exlr8_experts.zig").Source = if (exlr8) try @import("exlr8_experts.zig").open(a, io, dir, o.variant, &e.c, p) else null;
             defer if (units) |*s| s.deinit();
             if (units) |s| e.expert_identity = s.identity;
             if (o.variant != null and !exlr8) return p.reject("--variant requires a Qwen4 EXLR8 release folder");
-            const expert_bytes = packed_expert_bytes orelse if (units) |s| s.bytes else try @import("moe_quant.zig").bytes(a, io, dir, &e.c, p);
+            const use_bf16_moe = !use_exl3 and packed_expert_bytes == null and units == null and (if (@hasDecl(G, "usesBf16Moe")) G.usesBf16Moe(&e.reader, &e.c) else false);
+            const expert_bytes = if (use_exl3) blk: {
+                if (!@hasDecl(G, "exl3Bytes")) return error.Qwen4RoutedLayer;
+                break :blk try G.exl3Bytes(&e.reader, &e.c, try admission.maxBatchRows(o));
+            } else packed_expert_bytes orelse if (units) |s| s.bytes else if (use_bf16_moe) blk: {
+                if (!@hasDecl(G, "bf16MoeBytes")) return error.Qwen4RoutedLayer;
+                break :blk try G.bf16MoeBytes(&e.reader, &e.c, p);
+            } else try @import("moe_quant.zig").bytes(a, io, dir, &e.c, p);
             const total = try std.math.add(usize, bytes, expert_bytes);
-            var placed_options = o;
+            var placed_options = e.o;
             placed_options.embedding = placement.embedding;
             const mapped = if (G.kind == .metal and o.mapped != null)
                 try @import("core").safetensors.mapped_tables.bytes(e.reader.header)
@@ -154,8 +166,17 @@ pub fn Engine(comptime G: type) type {
                 try admission.Plan.makeWithLayout(&e.c, G.kind, try std.math.add(u64, total, lp.weight_bytes), lp.layout, lp.scratch_bytes, placed_options, p)
             else if (@hasDecl(G, "planFor"))
                 try G.planFor(b, &e.c, total, placed_options, p)
-            else
-                try admission.Plan.make(&e.c, G.kind, total, placed_options, p);
+            else blk: {
+                break :blk admission.Plan.make(&e.c, G.kind, total, placed_options, p) catch |err| inner: {
+                    if (err == error.Qwen4PathDoesNotFit and placed_options.ane_columns != 0) {
+                        std.log.warn("qwen4: the ANE share does not fit the device budget; prompts run on the GPU alone", .{});
+                        e.o.ane_columns = 0;
+                        placed_options.ane_columns = 0;
+                        break :inner try admission.Plan.make(&e.c, G.kind, total, placed_options, p);
+                    }
+                    return err;
+                };
+            };
             e.weights = Placed.openFor(a, b, &e.reader, &e.c, e.plan.weights, o.embedding_residency, p) catch |err| {
                 if (o.embedding_residency != .auto) @import("input_embedding.zig").refusal(p, placement.embedding, e.plan.device, o.budget, o.pinned_budget);
                 return err;
@@ -163,16 +184,23 @@ pub fn Engine(comptime G: type) type {
             e.stage = .weights;
             e.model = try Model.init(a, &e.weights, p);
             e.stage = .model;
-            if (G.kind == .cuda) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
+            if (G.kind == .cuda and !use_exl3) @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
             e.gpu = try loader.load(a, b, &e.c, p);
             e.stage = .gpu;
-            if (e.c.experts > 0) {
+            if (use_exl3) {
+                if (!@hasDecl(G, "loadExl3")) return error.Qwen4RoutedLayer;
+                try e.gpu.loadExl3(a, &e.reader, &e.weights.matrices, e.plan.rows, p);
+                @import("load_cache.zig").release(&e.reader.checkpoint, &e.model);
+            } else if (e.c.experts > 0) {
                 if (use_tfp6) {
                     if (!@hasDecl(G, "loadTfp6")) return error.Qwen4RoutedLayer;
                     try e.gpu.loadTfp6(a, io, dir, e.plan.rows, @intCast(e.plan.weights - bytes), p);
                 } else if (units) |*s| {
                     if (!@hasDecl(G, "loadExlr8")) return error.Qwen4RoutedLayer;
                     try e.gpu.loadExlr8(a, s);
+                } else if (use_bf16_moe) {
+                    if (!@hasDecl(G, "loadBf16Moe")) return error.Qwen4RoutedLayer;
+                    try e.gpu.loadBf16Moe(a, &e.reader, p);
                 } else if (@hasDecl(G, "loadExperts")) {
                     try e.gpu.loadExperts(a, io, dir, e.plan.rows, p);
                 } else return error.Qwen4RoutedLayer;
@@ -182,6 +210,14 @@ pub fn Engine(comptime G: type) type {
                 try e.gpu.loadLoop4Hc(a);
                 const lw = try LoopWeights.load(a, io, b, discovered.?.safetensors_path, lp.adapter, lp.num_passes);
                 e.loop4hc = .{ .adapter = lp.adapter, .schedule = lp.schedule, .weights = lw };
+            }
+            if (comptime (G.kind == .metal and @hasDecl(G, "has_ane") and G.has_ane)) {
+                if (e.o.ane_columns != 0) {
+                    e.gpu.loadShare(e.a, &e.reader, e.o.ane_columns) catch |err|
+                        std.log.warn("qwen4: the Neural Engine prompt share did not load ({s}); prompts run on the GPU alone", .{@errorName(err)});
+                    if (e.gpu.share != null)
+                        std.log.info("qwen4: the Neural Engine runs each prompt layer's first {d} gate/up rows", .{e.o.ane_columns});
+                }
             }
             // A backend may round an allocation up to its word (Vulkan: 4 bytes); the budget allows that, nothing more.
             e.scratch = try Scratch.open(b, e.plan.scratch, std.mem.alignForward(u64, e.plan.scratch, 16));
@@ -316,7 +352,27 @@ pub fn Engine(comptime G: type) type {
             }
             try e.scratch.rewind(0);
             try batch.begin();
-            var ops: @import("gpu_ops.zig").Ops(G) = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .trace = e.trace, .profile = profile, .head_rows = selection };
+            const Ops = @import("gpu_ops.zig").Ops(G);
+            var patches: [64]Ops.EmbedPatch = undefined;
+            var patch_count: usize = 0;
+            var patch_off: usize = 0;
+            for (items) |item| {
+                if (item.state.vision) |vis| {
+                    const p0 = item.state.base_pos;
+                    const n = item.tokens.len;
+                    for (vis.spans) |sp| {
+                        const lo = @max(p0, sp.at);
+                        const hi = @min(p0 + n, @as(usize, sp.at) + sp.n);
+                        if (lo < hi) {
+                            if (patch_count >= patches.len) return error.Qwen4BatchRows;
+                            patches[patch_count] = .{ .dst_row = patch_off + (lo - p0), .src = vis.rows, .src_row = sp.row + (lo - sp.at), .count = hi - lo };
+                            patch_count += 1;
+                        }
+                    }
+                }
+                patch_off += item.tokens.len;
+            }
+            var ops: Ops = .{ .gpu = &e.gpu, .model = &e.model, .scratch = &e.scratch, .host = e.a, .problem = p, .share_min_rows = e.o.streams, .trace = e.trace, .profile = profile, .head_rows = selection, .embed_patches = patches[0..patch_count] };
             var keeper: Keeper = .{ .e = e, .items = items };
             if (e.features and e.tap_count > 0) ops.taps = .{ .ptr = &keeper, .layers = e.tapLayers(), .keep = Keeper.keep };
             const logits = if (e.loop4hc) |*rt| blk: {
@@ -339,6 +395,7 @@ pub fn Engine(comptime G: type) type {
             try after.encode(&e.gpu, logits, items);
             if (comptime @hasDecl(G, "profileCut")) if (profile) |q| try q.token(&e.gpu);
             try e.gpu.submit();
+            if (comptime (G.kind == .metal and @hasDecl(G, "has_ane") and G.has_ane)) try e.gpu.shareDrain();
             off = 0;
             for (items) |item| {
                 const row = off + item.tokens.len - 1;
@@ -427,6 +484,61 @@ pub fn Engine(comptime G: type) type {
             if (!e.features or pos >= slot.rows_end or slot.rows_end - pos > e.featureRows()) return error.Qwen4FeatureRows;
             return pos % e.featureRows();
         }
+        pub fn canFusedArgmax(e: *const Self) bool {
+            if (e.trace != null) return false;
+            if (comptime !@hasDecl(G, "supportsFusedArgmax") or !@hasDecl(G, "projectArgmax")) return false;
+            return e.gpu.supportsFusedArgmax(e.model.head);
+        }
+        /// Greedy-only forward writes exact head picks to the existing drawer output.
+        pub fn forwardGreedy(e: *Self, items: []const Segment, out_buffer: B.Buffer, out_offset: usize, p: *cfg.Problem) !void {
+            if (!e.healthy()) return error.Qwen4EngineFailed;
+            if (!e.canFusedArgmax()) return error.Qwen4FusedArgmaxUnavailable;
+            var batch: Batch = .{ .items = items };
+            const count = try batch.count();
+            if (count > e.plan.rows) return error.Qwen4BatchRows;
+            for (items) |item| {
+                _ = try e.own(item.state);
+                try item.state.canBegin(item.tokens.len);
+                for (item.tokens) |token| if (token >= e.c.vocab) return error.TokenOutOfRange;
+            }
+            const tokens = try e.a.alloc(u32, count);
+            defer e.a.free(tokens);
+            var off: usize = 0;
+            for (items) |item| {
+                @memcpy(tokens[off..][0..item.tokens.len], item.tokens);
+                off += item.tokens.len;
+            }
+            var ls: [cfg.max_layers]graph.Layer = undefined;
+            const geometry = try graph.geometry(&e.c, try graph.layers(&e.c, &ls));
+            e.gpu.begin() catch |err| {
+                e.fail();
+                return err;
+            };
+            errdefer {
+                e.fail();
+                batch.poison();
+                for (items) |item| item.state.base_valid = false;
+                e.gpu.discard();
+            }
+            try e.scratch.rewind(0);
+            try batch.begin();
+            var ops: @import("gpu_ops.zig").Ops(G) = .{
+                .gpu = &e.gpu,
+                .model = &e.model,
+                .scratch = &e.scratch,
+                .host = e.a,
+                .problem = p,
+                .trace = null,
+                .fused_argmax = .{ .out_buffer = out_buffer, .out_offset = out_offset },
+            };
+            _ = try graph.forward(&ops, geometry, &batch, tokens);
+            if (e.features) {
+                if (e.tap_count == 0) try e.keepPlane(items, ops.hidden orelse return error.Qwen4ResidualMissing, 0, e.c.wide() * 2);
+                for (items) |item| (try e.own(item.state)).rows_end = item.state.base_pos + item.tokens.len;
+            }
+            try e.gpu.submit();
+            for (items) |item| (try e.own(item.state)).has_logits = false;
+        }
         pub fn keep(e: *Self, slot: *Slot, count: usize) !void {
             if (!e.healthy()) return error.Qwen4EngineFailed;
             _ = try e.own(&slot.state);
@@ -441,6 +553,7 @@ pub fn Engine(comptime G: type) type {
         pub fn release(e: *Self, slot: *Slot) !void {
             _ = try e.own(&slot.state);
             if (slot.state.rows != 0) try e.keep(slot, 0);
+            slot.state.vision = null;
             slot.leased = false;
             slot.has_logits = false;
         }

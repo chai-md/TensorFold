@@ -172,6 +172,7 @@ pub fn build(b: *std.Build) void {
         @import("zig/build/metal_prompt_sources.zig").hostSteps(b, runtime_mods.metal, runtime_mods.engine, test_step);
     }
     @import("zig/build/h3_host.zig").tests(b, target, test_step);
+    @import("zig/build/mistral_contrastive_host.zig").tests(b, test_step);
     @import("zig/build/h3_image_prompt.zig").tests(b, target, test_step);
     @import("zig/build/h3_image_decoder.zig").compileHost(b, target);
     @import("zig/build/h3_image_contract.zig").steps(b, target, optimize);
@@ -201,6 +202,8 @@ pub fn build(b: *std.Build) void {
         @import("zig/build/metal_prompt_sources.zig").steps(b, budget_mods.metal, budget_mods.engine, test_step);
         @import("zig/build/fsr.zig").deviceSteps(b, budget_mods.metal, budget_mods.engine, budget_mods.sources);
         b.step("test-shared-head-cost-metal-host", "Metal family head-cost grants without device execution").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = budget_mods.engine, .filters = &.{"shared head costs:"} })).step);
+        b.step("test-spark25-budget-metal-host", "Spark2.5's Metal load budget: shards, stacks and scratch against the limit, no device").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = budget_mods.engine, .filters = &.{"spark metal budget:"} })).step);
+        b.step("test-token-ids-metal-host", "Drafted and fed ids past the embedding refused before any device work").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = budget_mods.engine, .filters = &.{"token ids:"} })).step);
         @import("zig/build/flashnext_budget.zig").compileHost(b, budget_mods.metal, budget_mods.engine, budget_mods.lanes);
         @import("zig/build/residency_host.zig").compileHost(b, budget_mods.metal, budget_mods.engine, budget_mods.lanes);
         @import("zig/build/dsv41_metal.zig").steps(b, budget_mods.metal, budget_mods.sources, test_step);
@@ -221,6 +224,22 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("zig/src/families/moss_image/{s}.zig", .{name})), .target = target }) })).step);
     }
     @import("zig/build/metal_cost_host.zig").compile(b, draft_ids);
+    if (b.graph.host.result.os.tag != .macos) {
+        const admission_target = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos });
+        const admission_mods = metalEngineModules(b, admission_target, .Debug, draft_ids);
+        // This foreign target emits an object only; the host has no Apple frameworks to resolve at link time.
+        admission_mods.metal.frameworks.clearRetainingCapacity();
+        var admission_link: usize = 0;
+        while (admission_link < admission_mods.metal.link_objects.items.len) {
+            const object = admission_mods.metal.link_objects.items[admission_link];
+            if (object == .system_lib and std.mem.eql(u8, object.system_lib.name, "objc")) {
+                _ = admission_mods.metal.link_objects.orderedRemove(admission_link);
+            } else admission_link += 1;
+        }
+        const admission_empty = b.addWriteFiles().add("admission-compile-only.metallib", "");
+        admission_mods.sources.addImport("nemotron_packed_metallib", embedded(b, admission_empty, "nemotron_packed.metallib"));
+        @import("zig/build/residency_host.zig").compileTarget(b, admission_target, admission_mods.metal, admission_mods.engine, admission_mods.lanes);
+    }
     if (b.graph.host.result.os.tag != .macos) @import("zig/build/persistence_host.zig").steps(b, draft_ids);
     const cost_cases = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("zig/cost_rule_cases.zig"),
@@ -307,6 +326,13 @@ pub fn build(b: *std.Build) void {
         const lanes_mod = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = target, .optimize = .debug, .link_libc = true });
         const api_mod = b.createModule(.{ .root_source_file = b.path("zig/src/core/engine_api.zig"), .target = target, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = lanes_mod }} });
         _ = @import("zig/build/shard_helper.zig").attach(b, test_step, b.addTest(.{ .root_module = api_mod }), 4);
+        const lane_admit = b.step("test-lane-admit-host", "Lane host refusals at admission, ahead of the busy-lane hold");
+        lane_admit.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = api_mod, .filters = &.{ "never fit", "refuse-equipped" } })).step);
+        test_step.dependOn(lane_admit);
+        const cuda_admit = b.createModule(.{ .root_source_file = b.path("zig/src/native/cuda_admit.zig"), .target = target, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "engine_api", .module = api_mod }} });
+        const cuda_admit_step = b.step("test-cuda-admit-host", "CUDA admission: a non-paged refusal is wired, a window-only family has none");
+        cuda_admit_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cuda_admit })).step);
+        test_step.dependOn(cuda_admit_step);
     }
     poolChecks(b, b.graph.host, test_step);
     core_checks.tuneHostTests(b, b.graph.host, test_step);
@@ -323,6 +349,7 @@ pub fn build(b: *std.Build) void {
         @import("zig/build/vulkan_model.zig").steps(b, target, optimize, test_step, vulkan_options, build_options);
     }
     exlr8_build.hostTests(b, target, test_step);
+    @import("zig/build/exl3_quant.zig").hostTargets(b, target, optimize, test_step);
     @import("zig/build/gemma4_exlr8.zig").hostTests(b, test_step);
     xpu_build.steps(b, target, optimize, build_options);
     video_build.steps(b, target, test_step);
@@ -368,6 +395,7 @@ pub fn build(b: *std.Build) void {
     const template_limits = b.createModule(.{ .root_source_file = b.path("zig/src/core/template/template.zig"), .target = b.graph.host, .optimize = .Debug, .link_libc = true });
     b.step("test-template-limits-host", "Chat template nesting, render steps, stack and memory limits without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = template_limits, .filters = &.{"security:"} })).step);
     @import("zig/build/template_prefix.zig").add(b, test_step);
+    @import("zig/build/cpu.zig").steps(b, target, optimize, build_options, cuda_options.strip, test_step);
     sys_build.wire(b);
     @import("zig/build/checkpoint_config.zig").tests(b);
     @import("zig/build/checkpoint_config.zig").wire(b);

@@ -5,6 +5,8 @@ pub fn steps(b: *std.Build) void {
     const lanes = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });
     const context_tests = b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{"ctx "} }));
     b.step("test-context-depth-host", "Context price isolation and mixed-context draft budgets without devices").dependOn(&context_tests.step);
+    b.step("test-x3-copy-cap-host", "Copy-window prefix caps preserve real lane output bytes, sampled and greedy").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{"copy cap:"} })).step);
+    @import("structured_drafts_host.zig").steps(b, lanes);
     const lone_copy = b.step("test-lone-copy-host", "Lone-copy pricing and all existing lane depth/verification regressions without devices");
     _ = @import("shard_helper.zig").attach(b, lone_copy, b.addTest(.{ .root_module = lanes }), 4);
     b.step("test-draft-replay-host", "MTP and DFlash2-style drafting replayed from kept states mid-reply, without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{"draft replay:"} })).step);
@@ -13,6 +15,8 @@ pub fn steps(b: *std.Build) void {
     b.step("test-metal-cost-review-host", "Warm-budget and tile-edge regression controls without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = lanes, .filters = &.{"Metal review:"} })).step);
     @import("metal_cost_host.zig").steps(b, lanes);
     const api = b.createModule(.{ .root_source_file = b.path("zig/src/core/engine_api.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = lanes }} });
+    const warm = b.createModule(.{ .root_source_file = b.path("zig/src/native/planned_warm.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "lanes", .module = lanes }, .{ .name = "engine_api", .module = api } } });
+    b.step("test-metal-planned-warm-host", "Planned cache warm policy and unchanged normal marks without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = warm })).step);
     const interrupted = b.createModule(.{ .root_source_file = b.path("zig/src/core/lane_host_interrupted_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true, .imports = &.{.{ .name = "lanes", .module = lanes }} });
     b.step("test-lane-interrupted-host", "Interrupted prompt retention and clean retries without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = interrupted, .filters = &.{"interrupted prefill:"} })).step);
     const seeds = b.addOptions(); // -Dexplore-seeds=N sweeps N schedules; -Dexplore-seed=S replays one

@@ -15,6 +15,7 @@ pub const recall_store = @import("recall_store.zig");
 pub const sampling = @import("sampling.zig");
 pub const sampling_row = @import("sampling_row.zig");
 pub const penalty_rows = @import("penalty_rows.zig"); // presence and frequency entries for GPU and host draws
+pub const repetition = @import("repetition.zig"); // the shared FP32 full-prefix repetition host reference
 pub const fill = @import("fill.zig");
 pub const prefill_widths = @import("prefill_widths.zig");
 pub const solo_chunk = @import("solo_chunk.zig");
@@ -80,6 +81,7 @@ pub const LogprobRow = logprob.Row;
 pub const Trim = trim.Trim;
 
 test {
+    _ = @import("copy_cap_test.zig");
     std.testing.refAllDecls(@This());
     _ = @import("engine_test.zig");
     _ = @import("round_receipt.zig");
@@ -99,6 +101,7 @@ test {
     _ = @import("gpu_draw_test.zig");
     _ = @import("drafted_test.zig");
     _ = @import("drafted_lazy_test.zig");
+    _ = @import("drafted_admission_test.zig"); // ask 3: the admission refusal of concurrent drafting (PR 5102)
     _ = @import("drafter_depth_sweep_test.zig");
     _ = @import("drafted_chances_test.zig");
     _ = @import("drafted_copy_test.zig");
@@ -152,4 +155,5 @@ test {
 
 test {
     _ = pocket_usage;
+    _ = repetition;
 }

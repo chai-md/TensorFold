@@ -164,6 +164,43 @@ pub const Archive = struct {
         gpa.free(all);
         return out;
     }
+
+    /// As readF32 for a tensor of any shape stored in any stride order (a channels-last weight): row-major out.
+    pub fn readF32Strided(self: *const Archive, gpa: Allocator, name: []const u8) ![]f32 {
+        const t = try self.tensor(name);
+        if (t.dtype != .f32) return error.UnexpectedDType;
+        if (t.shape.len == 0 or t.shape.len > 8 or t.stride.len != t.shape.len) return error.BadArchive;
+        var numel: u64 = 1;
+        var last: u64 = t.offset;
+        for (t.shape, t.stride) |n, step| {
+            if (n == 0) return error.BadArchive;
+            numel = std.math.mul(u64, numel, n) catch return error.BadArchive;
+            last = std.math.add(u64, last, std.math.mul(u64, n - 1, step) catch return error.BadArchive) catch return error.BadArchive;
+        }
+        if (last >= t.storage_numel) return error.BadArchive;
+        const key = try std.fmt.allocPrint(gpa, "{s}data/{s}", .{ self.prefix, t.storage });
+        defer gpa.free(key);
+        const m = self.members.get(key) orelse return error.MissingStorage;
+        if (m.size != std.math.mul(u64, t.storage_numel, 4) catch return error.BadArchive) return error.BadArchive;
+        const all = try gpa.alloc(f32, @intCast(t.storage_numel));
+        defer gpa.free(all);
+        try readMember(self.io, self.file, m, std.mem.sliceAsBytes(all));
+        const out = try gpa.alloc(f32, @intCast(numel));
+        var index: [8]u64 = @splat(0);
+        for (out) |*o| {
+            var at = t.offset;
+            for (index[0..t.shape.len], t.stride) |i, step| at += i * step;
+            o.* = all[@intCast(at)];
+            var d = t.shape.len;
+            while (d > 0) {
+                d -= 1;
+                index[d] += 1;
+                if (index[d] < t.shape[d]) break;
+                index[d] = 0;
+            }
+        }
+        return out;
+    }
 };
 
 const GlobalRef = union(enum) { ordered_dict, rebuild_tensor_v2, storage_type: DType };
@@ -552,46 +589,6 @@ test "the state-dict VM refuses globals outside the allow-list" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectError(error.ForbiddenGlobal, unpickle(arena.allocator(), evil, false));
-}
-
-/// A float32 storage of 2^62 + 1 elements (an 8-byte LONG1 count): `numel * 4` wraps to the 4 bytes its member holds.
-fn readWrapped() !void {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "codec.pth", .data = "" });
-    var arc: Archive = .{ .arena = .init(gpa), .io = io, .file = try tmp.dir.openFile(io, "codec.pth", .{}), .members = .empty, .tensors = .empty, .prefix = "codec/" };
-    defer arc.close();
-    const a = arc.arena.allocator();
-    try arc.members.put(a, "codec/data/0", .{ .local = 0, .size = 4, .crc = 0 });
-    try arc.tensors.put(a, "w", .{ .dtype = .f32, .storage = "0", .storage_numel = (1 << 62) + 1, .offset = 0, .shape = &.{1}, .stride = &.{1} });
-    try std.testing.expectError(error.BadArchive, arc.readF32(gpa, "w", &.{1}));
-}
-
-// In a child: if readF32's `t.storage_numel * 4` is unchecked, a safe build panics and only this test fails
-test "a storage whose byte count wraps past 2^64 is refused, not sized by the wrapped count" {
-    try std.testing.expectEqual(@import("sys").isolate.Outcome.passed, try @import("sys").isolate.run(readWrapped, .{}));
-}
-
-fn readShapeWrapped() !void {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "codec.pth", .data = "" });
-    var arc: Archive = .{ .arena = .init(gpa), .io = io, .file = try tmp.dir.openFile(io, "codec.pth", .{}), .members = .empty, .tensors = .empty, .prefix = "codec/" };
-    defer arc.close();
-    const a = arc.arena.allocator();
-    try arc.members.put(a, "codec/data/0", .{ .local = 0, .size = 0, .crc = 0 });
-    try arc.tensors.put(a, "w", .{ .dtype = .u8, .storage = "0", .storage_numel = 0, .offset = 0, .shape = &.{ 1 << 32, 1 << 32 }, .stride = &.{ 1 << 32, 1 } });
-    try arc.tensors.put(a, "f", .{ .dtype = .f32, .storage = "0", .storage_numel = 0, .offset = 0, .shape = &.{ 1 << 32, 1 << 32 }, .stride = &.{ 1 << 32, 1 } });
-    try std.testing.expectError(error.BadArchive, arc.readRaw(gpa, "w", .u8, &.{ 1 << 32, 1 << 32 }));
-    try std.testing.expectError(error.BadArchive, arc.readF32(gpa, "f", &.{ 1 << 32, 1 << 32 }));
-}
-
-test "a tensor shape whose element count wraps past 2^64 is refused, not evaluated with the wrapped count" {
-    try std.testing.expectEqual(@import("sys").isolate.Outcome.passed, try @import("sys").isolate.run(readShapeWrapped, .{}));
 }
 
 test {

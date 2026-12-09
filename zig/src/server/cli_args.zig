@@ -15,6 +15,7 @@ pub const Args = struct {
     chat_template: ?[]const u8 = null,
     voices: ?[]const u8 = null,
     default_voice: []const u8 = "default",
+    zonos: @import("zonos_steer.zig").Paths = .{},
     alias: []const []const u8 = &.{},
     name_priority: []const []const u8 = &.{},
     api_key: []const []const u8 = &.{},
@@ -26,6 +27,8 @@ pub const Args = struct {
     metrics_open: bool = false,
     dashboard: bool = false,
     log_json: bool = false, // --log-json: access, ended and refused lines as one JSON object each
+    stall_ns: u64 = 0,
+    stall_exit: bool = false,
     context: ?i64 = null,
     profile: api.profile.Profile = .stable,
     max_frames: ?u32 = null,
@@ -71,15 +74,21 @@ pub const Args = struct {
     thinking_reserve: i64 = 0,
     loop_guard: bool = false,
     loop_guard_stop: bool = false, // the reply ends where the loop guard fires (implies --loop-guard)
-    tool_think_close: bool = false, // a required or named tool call closes thinking in time for the call
+    tool_think_close: bool = false,
+    responses_strict: bool = false, // a required or named tool call closes thinking in time for the call
     no_drafts: bool = false,
     keep_warm: i64 = 900, // seconds the idle keepalive runs after the last request ends (0: off)
     // Seconds idle past the last request before closing (0: never; next request reloads).
     idle_unload: i64 = 0,
+    /// --allow-switch NAME_OR_DIR, repeatable: the targets a switch may go to (the startup model is always one).
+    allow_switch: []const []const u8 = &.{},
     compact_auto: bool = false,
     compact_fraction: ?f64 = null,
     compact_keep: ?u32 = null,
     compact_memory: ?[]const u8 = null,
+    media_jobs_dir: ?[]const u8 = null,
+    workspace: ?[]const u8 = null,
+    workspace_state: ?[]const u8 = null,
     drafter: ?[]const u8 = null,
     drafter_name: ?[]const u8 = null, // retained before hub resolution for the engine's serving line
     drafter_bits: u8 = 4,
@@ -99,6 +108,8 @@ pub const Args = struct {
     loops: ?u32 = null, // passes over a looped model's recurrent block (null: the checkpoint's own)
     loop_adapter: ?[]const u8 = null, // Flash Next: a Looped Qwen3.8-Flash-Next overlay's ckpt .safetensors
     loop_passes: ?u32 = null, // its passes over the core layers (null: 2 with an adapter)
+    loop_cd_ref_first: ?bool = null, // its LoopCD reference: true first (m_0), false prev (m_{T-2}); null: the sidecar's loop_cd_ref
+    loop_cd_omega: ?f32 = null, // its LoopCD-Hidden weight (null: the sidecar's loop_cd_omega, 0 without one)
     precision: ?api.Precision = null, // an NVFP4 checkpoint's math on CUDA: NVIDIA's own (checkpoint) or full precision
     embedding_residency: ?api.EmbeddingResidency = null,
     mtp_drafts: ?u32 = null,
@@ -136,4 +147,9 @@ pub const Args = struct {
     myelin_cache_dir: ?[]const u8 = null, // --myelin-cache-dir: persisted evolved schedule directory
     myelin_no_cache: bool = false, // --myelin-no-cache: start cold without reading or writing disk cache
     myelin_day0: bool = false, // --myelin-day0: Day-0 for a model type no Metal engine claims (off: main's refusal)
+
+    /// Whether `--allow-switch` was given at all: its presence publishes `POST /v1/switch`, its values where it may go.
+    pub fn switching(a: Args) bool {
+        return a.allow_switch.len > 0;
+    }
 };

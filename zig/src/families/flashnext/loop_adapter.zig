@@ -47,90 +47,11 @@ pub const Target = enum(u8) {
     }
 };
 
-/// The base model's widths the overlay is checked against (Flash Next: 48 layers, 2,560 wide, 4 streams).
-pub const Geometry = struct {
-    layers: usize = 48,
-    hidden: usize = 2560,
-    streams: usize = 4,
-    /// Every `attn_interval`-th layer (1-based) is full attention (QSA); the rest are Gated DeltaNet.
-    attn_interval: usize = 4,
-
-    pub fn wide(g: Geometry) usize {
-        return g.hidden * g.streams;
-    }
-    pub fn isAttn(g: Geometry, layer: usize) bool {
-        return layer % g.attn_interval == g.attn_interval - 1;
-    }
-};
-
-pub const Config = struct {
-    core_start: usize = 16,
-    core_end: usize = 32,
-    coda_lora_layers: usize = 8,
-    lora_alpha: f32 = 32.0,
-    /// The checkpoint's trained pass count for clamping the pass/remaining slots; null: no cap (the slot tables' size).
-    t_max: ?usize = null,
-    per_pass: bool = true,
-
-    pub fn coreLen(c: Config) usize {
-        return c.core_end - c.core_start;
-    }
-
-    /// The highest pass/remaining slot read, or null: every slot the table holds.
-    pub fn maxSlot(c: Config) ?usize {
-        const t = c.t_max orelse return null;
-        return if (t >= 2) t - 2 else null;
-    }
-
-    pub fn check(c: Config, g: Geometry) error{BadLoopConfig}!void {
-        if (c.core_start >= c.core_end or c.core_end > g.layers) return error.BadLoopConfig;
-        if (!(c.lora_alpha >= 0) or !std.math.isFinite(c.lora_alpha)) return error.BadLoopConfig;
-    }
-};
-
-fn uintOf(v: std.json.Value) ?usize {
-    return switch (v) {
-        .integer => |i| if (i >= 0) @intCast(i) else null,
-        .float => |f| if (f >= 0 and f == @floor(f) and f < 1e9) @intFromFloat(f) else null,
-        else => null,
-    };
-}
-
-fn floatOf(v: std.json.Value) ?f64 {
-    return switch (v) {
-        .integer => |i| @floatFromInt(i),
-        .float => |f| f,
-        else => null,
-    };
-}
-
-fn readInto(o: std.json.ObjectMap, c: *Config) error{ BadLoopConfig, UnsupportedLoopMode }!void {
-    if (o.get("core_start")) |v| c.core_start = uintOf(v) orelse return error.BadLoopConfig;
-    if (o.get("core_end")) |v| c.core_end = uintOf(v) orelse return error.BadLoopConfig;
-    if (o.get("coda_lora_layers")) |v| c.coda_lora_layers = uintOf(v) orelse return error.BadLoopConfig;
-    if (o.get("lora_alpha")) |v| c.lora_alpha = @floatCast(floatOf(v) orelse return error.BadLoopConfig);
-    if (o.get("t_max")) |v| c.t_max = if (v == .null) null else uintOf(v) orelse return error.BadLoopConfig;
-    if (o.get("per_pass_conditioning")) |v| c.per_pass = switch (v) {
-        .bool => |b| b,
-        else => return error.BadLoopConfig,
-    };
-    if (o.get("mode")) |v| {
-        if (v != .string or !std.mem.eql(u8, v.string, "gated_workspace")) return error.UnsupportedLoopMode;
-    }
-}
-
-/// The sidecar `<ckpt>.json`, keys top-level (Strata) or under `loop_config` (published; nested wins).
-pub fn parseConfig(root: std.json.Value) error{ BadLoopConfig, UnsupportedLoopMode }!Config {
-    var c: Config = .{};
-    if (root != .object) return error.BadLoopConfig;
-    try readInto(root.object, &c);
-    if (root.object.get("loop_config")) |lc| {
-        if (lc != .object) return error.BadLoopConfig;
-        try readInto(lc.object, &c);
-    }
-    if (root.object.get("arch")) |a| if (a != .string or !std.mem.eql(u8, a.string, "qwen4_exp")) return error.BadLoopConfig;
-    return c;
-}
+const config = @import("loop_config.zig");
+pub const Geometry = config.Geometry;
+pub const Config = config.Config;
+pub const parseConfig = config.parseConfig;
+const uintOf = config.uintOf;
 
 // ---- the overlay checkpoint ----------------------------------------------------------------------------------------
 
@@ -505,10 +426,14 @@ pub const Step = struct {
     entry: bool = false,
     /// Before the step: streams = HCCrossPassMixer[core_step](streams, m_prev) (every extra pass step).
     mixer: bool = false,
+    /// Before the step (the coda's first): streams = LoopCD-Hidden(streams, m_prev), m_prev the last pass's input.
+    loop_cd: bool = false,
+    /// Before the step (pass 1's first): copy the streams, m_0, to LoopCD's scratch (ref "first" only).
+    save_m0: bool = false,
 
     /// The step reads materialized streams: the pending MoE write-back is applied before anything else.
     pub fn materialize(s: Step) bool {
-        return s.save_anchor or s.save_mprev or s.entry or s.mixer;
+        return s.save_anchor or s.save_mprev or s.entry or s.mixer or s.loop_cd or s.save_m0;
     }
 };
 
@@ -522,9 +447,9 @@ pub fn schedule(gpa: std.mem.Allocator, cfg: Config, layers: usize, passes: usiz
     }
     for (0..cfg.core_end) |l| try out.append(gpa, .{ .layer = @intCast(l), .save_anchor = l == cfg.core_start });
     for (1..passes) |p| for (0..cfg.coreLen()) |i| {
-        try out.append(gpa, .{ .layer = @intCast(cfg.core_start + i), .pass = @intCast(p), .core_step = @intCast(i), .save_mprev = i == 0, .entry = i == 0, .mixer = true });
+        try out.append(gpa, .{ .layer = @intCast(cfg.core_start + i), .pass = @intCast(p), .core_step = @intCast(i), .save_mprev = i == 0, .entry = i == 0, .mixer = true, .save_m0 = p == 1 and i == 0 and cfg.cdOn(passes) and cfg.cd_ref_first });
     };
-    for (cfg.core_end..layers) |l| try out.append(gpa, .{ .layer = @intCast(l) });
+    for (cfg.core_end..layers) |l| try out.append(gpa, .{ .layer = @intCast(l), .loop_cd = l == cfg.core_end and cfg.cdOn(passes) });
     return out.toOwnedSlice(gpa);
 }
 

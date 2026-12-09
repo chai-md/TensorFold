@@ -18,6 +18,7 @@ pub fn build(b: *std.Build) void {
         .root_module = exe_mod,
     });
     b.installArtifact(exe);
+    b.step("check-exe", "Compile the actual executable without creating a Vulkan device").dependOn(&exe.step);
 
     const lib_mod = b.createModule(.{
         .root_source_file = b.path("src/c_api.zig"),
@@ -34,6 +35,7 @@ pub fn build(b: *std.Build) void {
     });
     lib.step.dependOn(&exe.step);
     b.installArtifact(lib);
+    b.step("check-lib", "Compile the actual C library without creating a Vulkan device").dependOn(&lib.step);
 
     const header_install = b.addInstallFile(b.path("include/vulkan_tf.h"), "include/vulkan_tf.h");
     b.getInstallStep().dependOn(&header_install.step);
@@ -112,11 +114,11 @@ pub fn build(b: *std.Build) void {
     b.step("test-gb10-host", "GB10 memory, scan and native BF16 controls without a GPU").dependOn(&gb10_run.step);
     test_step.dependOn(&gb10_run.step);
     {
-        const export_mod = b.createModule(.{ .root_source_file = b.path("src/gb10_host_test.zig"), .target = target, .optimize = optimize, .link_libc = true });
-        linkPlatformLibs(export_mod, target.result.os.tag);
-        const export_run = b.addRunArtifact(b.addTest(.{ .root_module = export_mod, .filters = &.{"GB10 export:"} }));
-        export_run.has_side_effects = true;
-        b.step("export-gb10-shaders", "Export actual Vulkan shaders for independent validation").dependOn(&export_run.step);
+        const gb10_export_mod = b.createModule(.{ .root_source_file = b.path("src/gb10_host_test.zig"), .target = target, .optimize = optimize, .link_libc = true });
+        linkPlatformLibs(gb10_export_mod, target.result.os.tag);
+        const gb10_export_run = b.addRunArtifact(b.addTest(.{ .root_module = gb10_export_mod, .filters = &.{"GB10 export:"} }));
+        gb10_export_run.has_side_effects = true;
+        b.step("export-gb10-shaders", "Export actual Vulkan shaders for independent validation").dependOn(&gb10_export_run.step);
     }
     // Ergo and TFQ unit tests: their own roots, no Vulkan device either.
     const ergo_test_roots = [_][]const u8{ "src/tfq5.zig", "src/kernels_tfq5.zig", "src/kernels_ergo.zig", "src/ergo.zig" };
@@ -135,6 +137,18 @@ pub fn build(b: *std.Build) void {
         previous_compile = &compiled.step;
         test_step.dependOn(&b.addRunArtifact(compiled).step);
     }
+    const regression_mod = b.createModule(.{ .root_source_file = b.path("src/inkling2_request_test.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    linkPlatformLibs(regression_mod, target.result.os.tag);
+    const regression = b.addRunArtifact(b.addTest(.{ .root_module = regression_mod, .filters = &.{"Inkling memory:"} }));
+    b.step("test-inkling2-effort-host", "Inkling request effort formatting and precedence without a Vulkan device").dependOn(&regression.step);
+    const cache_mod = b.createModule(.{ .root_source_file = b.path("src/pack_cache_placement_test.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    linkPlatformLibs(cache_mod, target.result.os.tag);
+    const cache_run = b.addRunArtifact(b.addTest(.{ .root_module = cache_mod, .filters = &.{"Inkling memory:"} }));
+    b.step("test-pack-cache-placement-host", "Valid warm cache placement errors do not request a repack").dependOn(&cache_run.step);
+    const memory_mod = b.createModule(.{ .root_source_file = b.path("src/inkling2_memory_test.zig"), .target = target, .optimize = optimize, .link_libc = true });
+    linkPlatformLibs(memory_mod, target.result.os.tag);
+    const memory_run = b.addRunArtifact(b.addTest(.{ .root_module = memory_mod, .filters = &.{"Inkling memory:"} }));
+    b.step("test-inkling2-memory-host", "Inkling load budget, warm cache, KV transaction, OOM response and effort checks without a Vulkan device").dependOn(&memory_run.step);
 }
 
 fn linkPlatformLibs(mod: *std.Build.Module, os_tag: std.Target.Os.Tag) void {

@@ -20,6 +20,7 @@ pub const Config = struct {
     release_tokenizer_json: ?[]const u8 = null,
     /// --voices, --default-voice, --request-voices and --manage-voices; the last two off keep the startup catalog.
     voice: @import("voice_cli.zig").Config = .{},
+    zonos: @import("zonos_steer.zig").Paths = .{}, // --steer-bundle and the other ZONOS3 Mini files
     /// The served name first, then aliases, without repeats.
     model_ids: []const []const u8,
     /// Ids a request may name for background priority by default (--name-priority); each is in model_ids.
@@ -33,7 +34,8 @@ pub const Config = struct {
     loop_guard: bool = false,
     /// --loop-guard-stop: a guarded reply ends where the guard fires, with a loop error and no answer or calls.
     loop_stop: bool = false,
-    tool_think_close: bool = false, // --tool-think-close: a required or named call closes thinking in time
+    tool_think_close: bool = false,
+    responses_strict: bool = false, // --tool-think-close: a required or named call closes thinking in time
     keep_warm_s: i64 = 900, // seconds the idle keepalive runs after the last request ends (0: off)
     /// Seconds of idle past the last request before the engine closes; the next request reloads it (0: never).
     idle_unload_s: i64 = 0,

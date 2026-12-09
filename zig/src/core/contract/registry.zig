@@ -239,6 +239,7 @@ pub fn setFor(release: ?limits.Nvcc) limits.Nvcc {
 }
 /// A record's usage on every SM for images built by `release` (null: an image that names no compiler, cuda's).
 pub fn usageFor(r: CudaRecord, release: ?limits.Nvcc) [limits.sms.len]U {
+    if (@import("window_rows_records.zig").unmeasuredLater(r.launch.name, release)) return none;
     if (@import("exl3_prompt_pending.zig").owns(r.launch.name)) return none;
     if (release) |v| if (v.major == 13 and v.minor == 0) if (@import("measurements/main_130.zig").lookup(r.launch.name)) |u| return u;
     var u = r.usage;
@@ -486,6 +487,7 @@ const learning = @import("registry_learning.zig");
 pub const gradient_pending = learning.gradient_pending;
 pub const qwen_learning_pending = learning.qwen_learning_pending;
 pub const glm_pending = @import("glm_sampling_pending.zig");
+pub const repetition_sampling = @import("repetition_sampling_records.zig");
 pub const landed_cuda = joins.landed_cuda;
 pub const all_cuda = joins.all_cuda;
 pub const dsv41_pending = joins.dsv41_pending;
@@ -493,6 +495,7 @@ pub const sensenova_mhc = @import("sensenova_mhc_records.zig");
 test {
     _ = sensenova_mhc;
     _ = learning;
+    _ = repetition_sampling;
     _ = @import("qwen4_cuda_receipts_test.zig");
     _ = @import("moss_image_cuda_records.zig");
     _ = @import("sparse_attention_records.zig");
@@ -503,6 +506,7 @@ test {
     _ = @import("glm_l2pf_pending.zig");
     _ = @import("exl3_prompt_pending.zig");
     _ = @import("registry_pending_test.zig");
+    _ = @import("window_rows_records.zig");
     _ = @import("flashnext_pages_pending.zig");
     _ = @import("flashnext_attn_lanes_pending.zig");
     _ = @import("flashnext_loop_records.zig");

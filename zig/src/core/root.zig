@@ -1,4 +1,5 @@
 //! Backend-neutral engine parts: checkpoint files, the CUDA draft-depth rule, the copy index, the tokenizer.
+pub const stall_timeout = @import("stall_timeout.zig");
 
 pub const startup_receipt = @import("profile").startup_receipt;
 pub const benchmark_group = @import("benchmark_group.zig");
@@ -11,13 +12,19 @@ pub const gguf = @import("gguf.zig");
 pub const fitq = @import("fitq.zig");
 pub const npy = @import("npy.zig");
 pub const exl3_format = @import("exl3_format.zig");
+pub const exl3_ngram = @import("exl3_ngram.zig");
 pub const exlr8 = @import("exlr8.zig");
 pub const eaq_container = @import("eaq_container.zig");
 pub const digest_cache = @import("digest_cache.zig");
 pub const checkpoint_identity = @import("checkpoint_identity.zig");
 pub const disk_checkpoint_identity = @import("disk_checkpoint_identity.zig");
+pub const artifact_resolution = @import("artifact_resolution.zig");
+pub const deployment_fit = @import("deployment_fit.zig");
+pub const low_memory_plan = @import("low_memory_plan.zig");
+pub const expert_strip = @import("expert_strip.zig");
+pub const workspace_manifest = @import("workspace_manifest.zig");
 pub const checkpoint_read_ahead = @import("checkpoint_read_ahead.zig");
-pub const checkpoint = @import("checkpoint.zig");
+pub const checkpoint = @import("checkpoint.zig"); // this host's free-memory room, as the loaders pace on it
 pub const checkpoint_file_cache = @import("checkpoint_file_cache.zig");
 pub const dfloat11_config = @import("dfloat11_config.zig");
 pub const checkpoint_fixture = @import("checkpoint_fixture.zig");
@@ -101,6 +108,7 @@ pub const mel = @import("mel.zig");
 pub const kv_pool = @import("kv_pool.zig");
 pub const kv_prompts = @import("kv_prompts.zig");
 pub const state_walk = @import("state_walk.zig");
+pub const resource_limits = @import("resource_limits");
 
 test {
     _ = sparse_index;
@@ -164,6 +172,11 @@ test {
     _ = dfloat11_config;
     _ = @import("checkpoint_coded_test.zig");
     _ = checkpoint_identity;
+    _ = artifact_resolution;
+    _ = deployment_fit;
+    _ = low_memory_plan;
+    _ = @import("expert_strip_test.zig");
+    _ = @import("workspace_manifest_test.zig");
     _ = direct_io;
     _ = direct_gather;
     _ = frame_rounds;

@@ -25,6 +25,7 @@ sm_80, 86, 89, 120 and 121 and their launches fit each, but only GB10 was run.
 hf download ricursiveAI/Ripple-65B-Preview-NVFP4 --revision 99eea4477a001a41b86914e41feb4b2ed86105e5 \
   --local-dir models/ripple-65b-nvfp4
 zig build native -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm=121
+zig build grammar -Dxgrammar=PATH_TO_XGRAMMAR_v0.2.8   # structured output and forced tool calls
 zig-out/native/bin/tensorfold-native serve models/ripple-65b-nvfp4 --name ripple --port 8888 --context 32768
 ```
 
@@ -39,7 +40,7 @@ admission still gives eight streams (3.01 GiB each), and the prompt cache drops 
 
 Thinking follows the chat template, as on Metal: Ripple writes `<think>` itself when it thinks and answers bare
 otherwise, and the server files a reply without the block as answer. Its think markers are spelled from several
-tokens, so a thinking budget and logprobs are refused by name.
+tokens, so a thinking budget is refused by name. Logprobs are served.
 
 ## EXL3 pack
 
@@ -120,6 +121,14 @@ pick by at most 0.25 nats.
   and 8 streams. Each drafted reply also equals itself alone and with `"draft": false`, and cold 2,048- and
   8,192-token prompts give the plain reply. With the drafter's code built in, the plain engine's logits are unchanged
   bit for bit on all 2,586 rows.
+- Structured output and forced tool calls draw under the grammar's mask on the GPU: a row's copy with its disallowed
+  tokens at -inf, through the draw and argmax kernels of a row with no grammar. The first token and a 4-row window
+  under masks equal the plain draw over the same rows with the other tokens at -inf, greedy and sampled; the model's
+  rows keep their bits and the logprob rows read them; streams with no grammar in a round beside a masked stream
+  equal each alone. Served: 11 request forms (`response_format` json_object and json_schema; `guided_json`,
+  `guided_regex`, `guided_choice` and `guided_grammar`; `structured_outputs` json, json_object, regex, choice and
+  grammar), greedy and sampled, give valid replies, and tool calls with `tool_choice` `"auto"`, `"required"`, a named
+  function and a streamed required call agree. The plain dumps and reply hashes above are unchanged.
 
 ## Measured (GB10, NVFP4 release, `--context 32768`, no other model busy)
 
@@ -167,10 +176,8 @@ This is a host planner. It adds no CUDA drafter, selects no new verify width and
 Ripple DFlash2 integration still needs serial-versus-tree logits, token, KV and rollback checks on the same
 checkpoint and GPU, with greedy and seeded draws, partial acceptance, cancellation and concurrent streams.
 
-Structured output (`response_format`) and forced tool calls (`tool_choice` `"required"` or a named function) are not
-supported on CUDA yet: the server refuses them, because the CUDA family has no masked sampling. Tool calls with
-`tool_choice` `"auto"` work. No quality suite was run. Past 131,072 tokens, only the one near-cap prompt above was
-run. Only GB10 was run. Draft trees (several drafts a stream) are not done, and the drafter's kernel speed is not tuned.
+No quality suite was run. Past 131,072 tokens, only the one near-cap prompt above was run. Only GB10 was run. Draft
+trees (several drafts a stream) are not done, and the drafter's kernel speed is not tuned.
 
 ## Licence
 

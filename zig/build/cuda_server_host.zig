@@ -22,6 +22,20 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
     b.step("test-pair-health-host", "Pair failure status, public health and follower owner shutdown without sockets").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = pair_server, .filters = &.{"pair failure:"} })).step);
     const server_json = @import("server.zig").addTo(b, server_tests, host, .debug);
     b.step("test-cache-why-host", "Cache miss metadata, metrics and unchanged replies with diagnostics off").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"cache why:"} })).step);
+    // the server tests compile the real server's module, build_options included, so a route's release analyzes too
+    server_tests.addOptions("build_options", build_options);
+    // the plan shape is pure host arithmetic: its own step, so it runs on Windows too (the native root is POSIX)
+    const plan_shape = b.createModule(.{
+        .root_source_file = b.path("zig/src/native/cuda_plan_shape.zig"),
+        .target = host,
+        .optimize = .debug,
+        .link_libc = true,
+        .imports = &.{ .{ .name = "engine_api", .module = native_modules.api }, .{ .name = "cuda", .module = cuda } },
+    });
+    const plan_shape_run = b.addRunArtifact(b.addTest(.{ .root_module = plan_shape }));
+    b.step("test-cuda-plan-shape-host", "The switch's CUDA plan shape: device and host rooms and the checkpoint's own tower")
+        .dependOn(&plan_shape_run.step);
+    if (b.top_level_steps.get("test-cuda-host")) |all| all.step.dependOn(&plan_shape_run.step);
     @import("rank_secret_host.zig").cliTests(b, host, server_tests);
     const confidential_cli = b.createModule(.{
         .root_source_file = b.path("zig/src/server/cli.zig"),
@@ -62,6 +76,7 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
     const owner_socket = b.addTest(.{ .root_module = server_tests, .filters = &.{"Responses owner socket:"} });
     b.step("check-responses-owner-socket-host", "Compile authenticated Responses transport tests without listening").dependOn(&owner_socket.step);
     b.step("test-responses-owner-socket-host", "Authenticated Responses ownership over local HTTP and WebSocket sockets").dependOn(&b.addRunArtifact(owner_socket).step);
+    b.step("test-repetition-api-host", "Repetition factor parsing, greedy defaults and HTTP capability admission").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"repetition"} })).step);
     const startup_receipt = b.step("test-startup-receipt-host", "Monotonic startup receipts and fail-closed readiness without devices");
     const startup_spans = b.createModule(.{ .root_source_file = b.path("zig/src/core/startup_receipt.zig"), .target = host, .link_libc = true });
     startup_receipt.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = startup_spans, .filters = &.{"startup receipt:"} })).step);
@@ -90,6 +105,9 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
     eos_policy.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = kolibri1Module(b, host, .debug, cuda, mods.core, mods.lanes), .filters = &.{"EOS policy:"} })).step);
     b.step("test-serve-flags-host", "Serve flag parsing, the flat TOML reader and --config expansion, without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{ "--compact-at:", "--handover:", "flat TOML:", "serve --config:", "serve --variant" } })).step);
     b.step("test-request-deadline-host", "deadline_s: the server ends a reply at its deadline with usage and ids").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"request deadline:"} })).step);
+    const router = b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"serve --router:"} }));
+    router.has_side_effects = true; // its children are /bin/sh processes and its fakes loopback sockets
+    b.step("test-router-host", "serve --router: config, routing, child lifecycle and byte-for-byte relay with fake children").dependOn(&router.step);
     b.step("test-dory-cli-host", "Dory CUDA loop option forwarding and invalid-value refusals").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"--device and --segments:"} })).step);
     b.step("test-dory-chat-host", "Dory chat template, EOS, reasoning split and qwen3_coder call on the CPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"Dory chat:"} })).step);
     b.step("test-embeddings-protocol-host", "Embedding request and response contracts without an admitted model or GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"embeddings protocol:"} })).step);
@@ -142,6 +160,13 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
     salts.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{ "salts:", "salts per key:", "two salts never", "a salted text prompt", "the routes:", "cache salt isolation:" } })).step);
     salts.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = native_modules.api, .filters = &.{ "one salt keeps", "the disk store keeps salted", "a salted request neither" } })).step);
     b.step("test-ocr-host", "OCR route readers, shared page steps and dialects without a GPU").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"ocr "} })).step);
+    const stall = b.step("test-lane-stall-host", "--stall-seconds: blocked lane health, admission, recovery and exit, and SSE keepalives, without a device");
+    stall.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{ "lane sentinel", "a silent engine" } })).step);
+    const stall_core = b.addRunArtifact(b.addTest(.{ .root_module = native_modules.api, .filters = &.{"lane sentinel"} }));
+    stall.dependOn(&stall_core.step);
+    const stall_state = b.step("test-lane-stall-state-host", "Stall health, admission, counters and exit decisions without listening sockets");
+    stall_state.dependOn(&stall_core.step);
+    stall_state.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{"lane sentinel"} })).step);
     const server_bin = b.addTest(.{ .root_module = server_tests });
     var server_runs: [8]*std.Build.Step.Run = undefined;
     inline for (0..server_runs.len) |shard_i| {
@@ -190,6 +215,11 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
         "test-server-cpu",
         "The HTTP server's unit tests (routes, templates, tool parsing) without a GPU",
     );
+    // --allow-switch: the switch's lifecycle, refusals, HTTP surfaces and the review's own regressions
+    b.step("test-model-switch-host", "Model switch state, admission, release rule, status surfaces and idle reload without a GPU")
+        .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{ "switch:", "switch text:", "switch review:", "admission:", "release:", "idle switch:" } })).step);
+    b.step("test-model-switch-diagnostics-host", "Allocation failures and switch route scope responses without sockets")
+        .dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server_tests, .filters = &.{ "model_switch_diagnostics_test.", "with --allow-switch a flush during a stop" } })).step);
     for (server_runs) |run| {
         step.dependOn(&run.step);
         server_step.dependOn(&run.step);
@@ -199,7 +229,7 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
     // the server goldens and Cortheon's fuzz step here when the target is not macOS, whose Metal build defines them
     if (server_steps) {
         golden_build.step(b, host, server_tests, native_modules.api, mods.tokenizer, template, native_modules.engines);
-        @import("cortheon_fuzz.zig").add(b, host, native_modules.api, mods.tokenizer, template, mods.core);
+        @import("cortheon_fuzz.zig").add(b, host, native_modules.api, mods.tokenizer, template, mods.core, build_options);
         @import("stream_scan_bench.zig").add(b, host, native_modules.api, mods.tokenizer, template, mods.core);
         // the PDF render worker from this host's CUDA tensorfold-native, as metal_targets.zig has it; POSIX only
         if (host.result.os.tag != .windows) {
@@ -214,5 +244,6 @@ pub fn steps(b: *std.Build, host: std.Build.ResolvedTarget, cuda: *std.Build.Mod
             b.step("test-pdf-worker", "The PDF render worker spawned from tensorfold-native, rendering where libpdfium is found").dependOn(&pdf_worker_run.step);
         }
     }
+    @import("mcp_host.zig").add(b, server_tests, native_modules.engines, @import("cuda.zig").checkpointCli(b, host, .debug, false, native_modules.engines, mods.core), step);
     return .{ template, server_tests };
 }

@@ -141,6 +141,12 @@ pub fn kvNeed(p: *anyopaque, prompt: u32, max_tokens: u32) @import("engine_api")
     return .{ .one = .{ .n = pages_mod.need(pages.layout, prompt, max_tokens) } };
 }
 
+/// Why a request can never fit (past the window or the KV table): refused at admission, before any rank step.
+pub fn refuse(p: *anyopaque, prompt: u32, max_tokens: u32) ?[]const u8 {
+    const own: *Owned = @ptrCast(@alignCast(p));
+    return own.lanes.refuse(prompt, max_tokens);
+}
+
 /// The page pool the load ledger watches: rank 0's, the one that takes and gives pages for every rank.
 pub fn kvPool(p: *anyopaque) ?kv.Source {
     const own: *Owned = @ptrCast(@alignCast(p));
@@ -592,3 +598,5 @@ test "the plan's window, the context and a verify window, takes the pages of a s
         try std.testing.expectEqual(pages_mod.tableLen(capacity(context)), l.pages(context + window_rows));
     }
 }
+
+pub const linkCapacity = @import("cuda_link.zig").linkCapacity;

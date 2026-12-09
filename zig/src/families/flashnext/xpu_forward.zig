@@ -7,8 +7,10 @@ const ple = @import("xpu_ple.zig");
 const ld = @import("xpu_load.zig");
 pub const st = @import("xpu_state.zig");
 pub const ops = @import("xpu_ops.zig");
+pub const dflash2 = @import("xpu_dflash2.zig");
 
 pub const has_qwen4_fp8 = kbin.flashnext_fp8.len != 0;
+pub const has_qwen4_tfq = @hasDecl(kbin, "tfq6") and kbin.tfq6.len != 0;
 
 pub const RankSeq = st.RankSeq;
 pub const Seq = st.Seq;
@@ -27,7 +29,6 @@ const max_verify_rows = ld.max_verify_rows;
 const Dev = ld.Dev;
 const TpShape = ld.TpShape;
 const off = ld.off;
-
 pub const Runner = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -46,6 +47,7 @@ pub const Runner = struct {
     draft_ids: []u32 = &.{},
     has_mtp: bool = false,
     host_cache: bool = false,
+    df: ?*dflash2.Drafter = null, // --drafter: DFlash2 drafter on rank 0 (TP 1, 2 or 4)
     // Shared USM host staging for zero-sync DMA uploads & fast small readbacks
     host_ids: []i32 = &.{},
     host_ple: []u16 = &.{},
@@ -58,13 +60,14 @@ pub const Runner = struct {
     cur: *Seq = undefined,
     last_rows: u32 = 0,
 
-    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize, host_cache: bool) !*Runner {
+    pub fn initTp(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, max_len: usize, tp: usize, want_mtp: bool, chunk_cap_in: usize, host_cache: bool, ctrl_fast: bool) !*Runner {
         const chunk_cap = @min(@max(chunk_cap_in, ld.chunk_rows), ld.max_chunk_rows);
         const model = try ld.geometry.read(gpa, io, dir);
         const shp = try TpShape.forModel(model, tp);
-        if (model.fp8 and !has_qwen4_fp8) return error.Qwen4Fp8PrototypeDisabled;
-        if (model.fp8 and max_len > 65536) return error.Qwen4Fp8ContextTooLarge;
-        const want_drafts = want_mtp and !model.fp8;
+        if (model.format == .tfq and !has_qwen4_tfq) return error.Qwen4TfqPrototypeDisabled;
+        if (model.format == .fp8 and !has_qwen4_fp8) return error.Qwen4Fp8PrototypeDisabled;
+        if (model.qwen4() and max_len > 65536) return error.Qwen4Fp8ContextTooLarge;
+        const want_drafts = want_mtp and !model.qwen4();
         const r = try gpa.create(Runner);
         errdefer gpa.destroy(r);
         r.* = .{
@@ -80,7 +83,7 @@ pub const Runner = struct {
             .host_cache = host_cache,
         };
 
-        r.ngram = try ple.Ngram.initWithFormat(gpa, io, dir, model.fp8);
+        r.ngram = try ple.Ngram.initWithFormat(gpa, io, dir, model.format);
         errdefer r.ngram.deinit();
         r.eos = r.ngram.hash.eos;
         if (r.ngram.width() != model.hidden or r.ngram.hash.n != 3) return error.UnexpectedCheckpointPle;
@@ -95,7 +98,7 @@ pub const Runner = struct {
             };
             ze.Gpu.closePeers(r.gpus[0..tp]);
         }
-        if (model.fp8) for (r.gpus[0..tp], 0..) |*gpu, rk| {
+        if (model.format == .fp8) for (r.gpus[0..tp], 0..) |*gpu, rk| {
             const mem = gpu.memory() catch continue;
             if (mem.free < shp.fp8WeightFloor()) {
                 std.log.err("Qwen4 FP8 rank {d} has {d} bytes free, fewer than the {d} bytes needed for experts, embedding and head", .{ rk, mem.free, shp.fp8WeightFloor() });
@@ -104,7 +107,7 @@ pub const Runner = struct {
         };
 
         for (0..tp) |rk| {
-            r.devs[rk] = try Dev.initFromGpu(r.gpus[rk], model);
+            r.devs[rk] = try Dev.initFromGpu(r.gpus[rk], model, ctrl_fast);
             r.gpus[rk] = r.devs[rk].g; // keep module/kernel/list handles tracked in gpus[rk].owned
             r.lists[rk] = r.devs[rk].list;
         }
@@ -135,6 +138,16 @@ pub const Runner = struct {
         for (0..tp) |rk| {
             r.acts[rk] = try st.allocRankActs(&r.devs[rk], shp, rk, chunk_cap, nb_max, r.draft_ids.len, r.has_mtp);
         }
+        if (model.format == .tfq and tp > 1) {
+            for (r.devs[0..tp], 0..) |*d, rank| {
+                for (r.acts[0..tp], 0..) |*a, owner| {
+                    if (rank != owner) try d.g.makeResident(a.tfq.?.down, chunk_cap * 9 * model.hidden * 2);
+                }
+            }
+        }
+        for (r.acts[0..tp], 0..) |a, owner| if (a.qsa_shard) |shard| {
+            for (0..tp) |rk| if (rk != owner) try r.devs[rk].g.makeResident(shard, qsa.shardBytes(chunk_cap, tp));
+        };
         // Make shard_logits and shard_dlogits P2P-resident on Rank 0 for cross-GPU DMA gather!
         if (tp > 1) {
             for (1..tp) |rk| {
@@ -161,6 +174,7 @@ pub const Runner = struct {
         for (0..r.tp) |rk| r.devs[rk].deinit();
         r.ngram.deinit();
         if (r.draft_ids.len > 0) r.gpa.free(r.draft_ids);
+        if (r.df) |df| r.gpa.destroy(df);
         for (0..r.tp) |rk| r.gpus[rk] = r.devs[rk].g;
         ze.Gpu.closePeers(r.gpus[0..r.tp]);
         r.gpa.destroy(r);
@@ -180,8 +194,12 @@ pub const Runner = struct {
     pub const snapSave = st.snapSave;
     pub const snapRestore = st.snapRestore;
     pub const snapDrop = st.snapDrop;
+    pub const loadDrafter = st.loadDrafter;
+    pub const dflashPropose = st.dflashPropose;
     pub const gdnRank = ops.gdnRank;
-    pub const attnRank = ops.attnRank;
+    const qsa = @import("xpu_qsa.zig");
+    pub const attnRank = qsa.attnRank;
+    pub const finishMoe = ops.finishMoe;
     pub const moeRank = ops.moeRank;
     pub const pleRank = ops.pleRank;
     pub const gdnMultiRank = ops.gdnMultiRank;
@@ -198,6 +216,7 @@ pub const Runner = struct {
         if (!inplace and rows > max_verify_rows) return error.WindowTooWide;
 
         const pos0: usize = s.pos;
+        const df_pass = if (r.df) |df| df.passTaps(&s.df, inplace, pos0, rows) else null;
         if (!inplace) {
             s.win_pos0 = s.pos;
             s.win_rows = @intCast(rows);
@@ -228,10 +247,10 @@ pub const Runner = struct {
                 const a = &r.acts[rk];
                 const lw = &r.weights[rk].layers[0];
                 try ops.hcReadout(d, a, lw.attn_hc, a.h, a.dummy, a.dummy, 0, rows);
-                const out_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
+                const out_dst = if (r.shp.reducesAttention()) r.comm.currentSendBuf(rk) else a.branch;
                 try r.gdnRank(rk, lw, 0, &s.ranks[rk], rows, inplace, out_dst);
             }
-            try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.model.hidden);
+            if (r.shp.reducesAttention()) try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.model.hidden);
             for (0..r.tp) |rk| {
                 const d = &r.devs[rk];
                 const a = &r.acts[rk];
@@ -240,7 +259,7 @@ pub const Runner = struct {
                 const moe_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
                 try r.moeRank(rk, lw, rows, moe_dst);
             }
-            try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.model.hidden);
+            try r.finishMoe(rows, br_dst[0..r.tp]);
             // Write Layer 0's MoE branch back into H before Layer 1 PLE runs!
             for (0..r.tp) |rk| {
                 const d = &r.devs[rk];
@@ -265,10 +284,13 @@ pub const Runner = struct {
                 const lw = &r.weights[rk].layers[l];
                 try ops.hcReadout(d, a, lw.attn_hc, a.h, a.branch, a.inj, pending_br, rows);
             }
-            for (0..r.tp) |rk| {
+            if (df_pass) |dp| if (r.df.?.tapSlotForNextLayer(l)) |ti| try r.df.?.captureTap(&r.devs[0], r.acts[0].h, r.acts[0].mixed, dp.taps, rows, ti, dp.row0);
+            if (inplace and !ld.linearLayer(l) and qsa.useShards(r, pos0, rows)) {
+                try qsa.prefill(r, l, pos0, rows);
+            } else for (0..r.tp) |rk| {
                 const a = &r.acts[rk];
                 const lw = &r.weights[rk].layers[l];
-                const out_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
+                const out_dst = if (r.shp.reducesAttention()) r.comm.currentSendBuf(rk) else a.branch;
                 if (lw.linear) {
                     try r.gdnRank(rk, lw, ld.linearIndex(l), &s.ranks[rk], rows, inplace, out_dst);
                 } else {
@@ -277,7 +299,7 @@ pub const Runner = struct {
                     try r.attnRank(rk, lw, rs.kc[ai], rs.vc[ai], rs.ikc[ai], rs.pooled[ai], pos0, rows, out_dst);
                 }
             }
-            try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.model.hidden);
+            if (r.shp.reducesAttention()) try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.model.hidden);
             for (0..r.tp) |rk| {
                 const d = &r.devs[rk];
                 const a = &r.acts[rk];
@@ -290,7 +312,7 @@ pub const Runner = struct {
                 const moe_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
                 try r.moeRank(rk, lw, rows, moe_dst);
             }
-            try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], rows * r.shp.model.hidden);
+            try r.finishMoe(rows, br_dst[0..r.tp]);
             pending_br = 1;
         }
 
@@ -348,6 +370,7 @@ pub const Runner = struct {
             try r.syncAll();
             r.last_rows = 0;
         }
+        if (inplace) if (r.df) |df| try df.absorb(&r.devs[0], &s.df, df.taps, pos0, rows, df.skip_below);
         if (inplace) {
             s.pos += @intCast(rows);
             s.win_open = false;
@@ -409,6 +432,7 @@ pub const Runner = struct {
             // Keep last accepted row's streams in `last_streams` as well
             try d.copy(rs.last_streams, off(rs.verify_streams, (k - 1) * r.shp.model.wide() * 2), r.shp.model.wide() * 2);
         }
+        if (r.df) |df| try df.absorb(&r.devs[0], &s.df, s.df.vtaps.?, s.win_pos0, k, 0);
 
         if (kept < s.win_rows) {
             var hist = s.win_history;
@@ -458,10 +482,10 @@ pub const Runner = struct {
             // 4. MTP Attention sub-block over `m` rows at `mtp_pos0`
             try ops.hcReadout(d, a, mw.layer.attn_hc, a.h, a.dummy, a.dummy, 0, m);
             const rs = &r.cur.ranks[rk];
-            const out_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
+            const out_dst = if (r.shp.reducesAttention()) r.comm.currentSendBuf(rk) else a.branch;
             try r.attnRank(rk, &mw.layer, rs.mtp_kc.?, rs.mtp_vc.?, rs.mtp_ikc.?, rs.mtp_pooled.?, mtp_pos0, m, out_dst);
         }
-        try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], m * r.shp.model.hidden);
+        if (r.shp.reducesAttention()) try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], m * r.shp.model.hidden);
 
         if (!last) {
             try r.syncAll();
@@ -565,27 +589,6 @@ pub const Runner = struct {
     }
 
     pub fn fetchRowLogits(r: *Runner, out: []f32) !void {
-        const rows = out.len / vocab;
-        const d0 = &r.devs[0];
-        const a0 = &r.acts[0];
-        for (0..rows) |row_i| {
-            const src = off(a0.logits_bf16.?, row_i * vocab * 2);
-            try d0.launch(d0.k.bf16_to_f32, .{ .x = (vocab + 255) / 256 }, .{ src, a0.row_f32.?, @as(i32, vocab) });
-            try d0.sync();
-            // Copy through host USM or direct Ze copy
-            const dst_bytes = std.mem.sliceAsBytes(out[row_i * vocab ..][0..vocab]);
-            if (d0.staging.len == 0) {
-                const cap: usize = 8 << 20;
-                d0.staging = @as([*]u8, @ptrCast(try d0.g.hostAlloc(cap)))[0..cap];
-            }
-            var done: usize = 0;
-            while (done < dst_bytes.len) {
-                const n = @min(d0.staging.len, dst_bytes.len - done);
-                try d0.copy(d0.staging.ptr, off(a0.row_f32.?, done), n);
-                try d0.sync();
-                @memcpy(dst_bytes[done .. done + n], d0.staging[0..n]);
-                done += n;
-            }
-        }
+        return @import("xpu_forward_logits.zig").fetchRowLogits(r, out);
     }
 };

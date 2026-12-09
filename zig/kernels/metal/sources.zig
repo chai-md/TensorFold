@@ -81,8 +81,11 @@ pub const core_binned_projection = @embedFile("core/binned_projection.metal");
 pub const core_tile_qmm = @embedFile("core/tile_qmm.metal") ++ @embedFile("core/tile_qmv.metal") ++
     @embedFile("core/tile_qmv_rows.metal");
 pub const core_exl3_projection = @embedFile("core/exl3_projection.metal");
+pub const core_exl3_nax = @embedFile("core/exl3_nax.metal");
 /// The EXL3 projection with its 2-16 row bodies and the gate/up pair's SwiGLU (`core/exl3_rows.metal`).
 pub const core_exl3_rows = core_exl3_projection ++ @embedFile("core/exl3_rows.metal");
+/// Native EXL3 quantizer Metal kernels (FWHT, factored 65,536-state Viterbi, LDLQ update).
+pub const exl3_quant = @import("exl3_quant/sources.zig");
 pub const core_exlr8_projection = @embedFile("core/exlr8_codebooks.h") ++ @embedFile("core/exlr8_projection.metal");
 pub const core_exlr8_dense = @embedFile("core/exlr8_codebooks.h") ++ @embedFile("core/exlr8_dense_v4.h") ++ @embedFile("core/exlr8_dense.metal");
 pub const core_exlr8_prompt = @embedFile("core/exlr8_prompt.metal");
@@ -214,6 +217,8 @@ pub const moss_image = @embedFile("prefill/attention_nax.metal") ++ vision_helpe
 /// Unlimited-OCR-2: its image encoder's and decoder's own steps (projections: core_qwen_vision).
 pub const uocr = vision_helpers ++ @embedFile("uocr/vision.metal");
 pub const uocr_decoder = vision_helpers ++ @embedFile("uocr/decoder.metal");
+/// Qwen3-ASR's own steps (the binding embeds them as a metallib; the contract compiles this text).
+pub const qwen3_asr = @embedFile("qwen3_asr/qwen3_asr.metal");
 /// MOSS-Image's image decoder: its own float32 steps, without a template.
 pub const moss_image_decoder = @embedFile("moss_image_decoder.metal");
 /// Idol's decoders' own steps and attention (families/idol/decoder_kernels.zig); projections, norms: the denoiser's.
@@ -351,6 +356,15 @@ pub const core_contract_controls = @embedFile("core/contract_controls.metal");
 pub const gemma4_affine_mm = @embedFile("gemma4/affine_mm.metal");
 pub const gemma4_lane_projection = @embedFile("gemma4/lane_projection.metal");
 
+/// ZONOS3's kernels (zonos3.metallib is built ahead of time); the kernel contract compiles them from this text.
+pub const zonos3 = struct {
+    pub const common = @embedFile("zonos3/z3_common.h");
+    pub const backbone = @embedFile("zonos3/backbone.metal");
+    pub const codec = @embedFile("zonos3/codec.metal");
+    pub const encoder = @embedFile("zonos3/encoder.metal");
+    pub const teacher = @embedFile("zonos3/teacher.metal");
+};
+
 /// Drama 3's kernels (drama3.metallib is built ahead of time); the kernel contract compiles them from this text.
 pub const drama3 = struct {
     pub const common = @embedFile("drama3/d3_common.h");
@@ -371,7 +385,7 @@ pub const drama3 = struct {
 };
 
 pub const core_weight_only_body = @embedFile("core/weight_only.h");
-pub const core_weight_only = @embedFile("core/weight_only.metal");
+pub const core_weight_only = (@embedFile("core/weight_only.metal") ++ @embedFile("core/weight_only_fast_math.metal") ++ @embedFile("core/weight_only_fast.metal") ++ @embedFile("core/weight_only_argmax.metal"));
 pub const core_hc_activation_body = @embedFile("core/hc_activation.h");
 pub const core_hc_activation = @embedFile("core/hc_activation.metal");
 pub const core_hc_pointwise = @embedFile("core/hc_pointwise.metal");
@@ -408,3 +422,26 @@ pub const glm_dflash_opt = @embedFile("glm_dflash_opt.metal");
 pub const q27_mlp_xs = @embedFile("qwen27/mlp_xs.metal");
 
 pub const gemma4_exlr8 = core_exlr8_dense ++ @embedFile("gemma4/exlr8.metal");
+/// Mistral-Contrastive elementwise, normalization, 1D/2D/3D RoPE, unfold and pool kernels.
+pub const mistral_contrastive_ops = core_activations ++ @embedFile("mistral_contrastive/ops.metal");
+/// Mistral-Contrastive BF16 NAX GEMM (including patch_conv).
+pub const mistral_contrastive_gemm = gemm_nax ++ @embedFile("mistral_contrastive/gemm.metal");
+/// Mistral-Contrastive causal (text) and bidirectional (vision/temporal) NAX self-attention.
+pub const mistral_contrastive_attn = @embedFile("mistral_contrastive/attn_nax.metal");
+const dory_src = @import("dory/sources.zig");
+/// Dory 1.0 nGPT glue, decode SDPA, EXL3 embed, and bf16 matvecs (precise math).
+pub const dory_glue = @embedFile("core/bf16_matvec.metal") ++ dory_src.glue;
+/// Dory 1.0 prompt attention on tensor units (nax.h inlined at load).
+pub const dory_attention_nax = "#define TF_PROMPT_ATTENTION dory_prompt_attention\n" ++ prompt_attention_nax;
+/// Dory 1.0 GQA-packed PT=bfloat prompt attention on M5 tensor units (nax.h inlined at load).
+pub const dory_attention_gqa_nax = "#define TF_PROMPT_ATTENTION dory_prompt_attention\n" ++ dory_src.prompt_attention_nax;
+/// Dory 1.0 compact <= 8 KB TG-memory Metal 3 prompt attention for pre-M5 Apple GPUs.
+pub const dory_prompt_attention_pre_m5 = dory_src.prompt_attention_pre_m5;
+/// Dory 1.0 dense EXL3-K4 (mcg) Metal 4 NAX projections and fused qkvg/gu rotations (nax.h prepended at load).
+pub const dory_exl3_nax = dory_src.exl3_nax;
+/// Dory 1.0 fused Block-FP8 NAX LM head with logit_eff scaling and argmax (nax.h prepended at load).
+pub const dory_fp8_head_nax = dory_src.fp8_head_nax;
+/// Dory 1.0 dense EXL3 (K=3/4/5 + generic) Metal 3 simdgroup_matrix projections for pre-M5 Apple GPUs.
+pub const dory_exl3_pre_m5 = dory_src.exl3_pre_m5;
+/// Dory 1.0 128x128 OCP E4M3FN Block-FP8 LM head Metal 3 simdgroup_matrix kernels for pre-M5 Apple GPUs.
+pub const dory_fp8_pre_m5 = dory_src.fp8_pre_m5;

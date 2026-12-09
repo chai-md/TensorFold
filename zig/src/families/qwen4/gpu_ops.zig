@@ -12,14 +12,24 @@ pub fn Ops(comptime G: type) type {
     return struct {
         const Self = @This();
         pub const Tensor = Scratch.Tensor;
+        pub const EmbedPatch = struct { dst_row: usize, src: B.Buffer, src_row: usize, count: usize };
+        pub const FusedArgmax = struct {
+            out_buffer: B.Buffer,
+            out_offset: usize,
+        };
         gpu: *G,
         model: *Model,
         scratch: *Scratch,
         host: std.mem.Allocator,
         problem: *cfg.Problem,
+        /// A decode round's rows stay on the GPU: the ANE share must not make tokens depend on co-batched rows.
+        share_min_rows: usize = 1,
+        /// The running layer's share handoff, when gate's denseProject started one.
+        ane: ?AnePending = null,
         hidden: ?Tensor = null,
         layer_mark: usize = 0,
         head_rows: arena_.HeadRows = .all,
+        embed_patches: []const EmbedPatch = &.{},
         trace: ?@import("node_trace.zig").Sink(B) = null,
         trace_layer: ?usize = null,
         trace_scope: []const u8 = "",
@@ -28,6 +38,7 @@ pub fn Ops(comptime G: type) type {
         boundary: graph.Boundary = .attention,
         taps: ?Taps = null,
         finished: usize = 0,
+        fused_argmax: ?FusedArgmax = null,
         /// A drafter's tapped layers: tap L is layer L's output, the mix entering layer L + 1, kept as it is made.
         pub const Taps = struct { ptr: *anyopaque, layers: []const u32, keep: *const fn (*anyopaque, usize, Tensor) anyerror!void };
         fn note(o: *Self, layer: ?usize, scope: []const u8, node: []const u8, x: Tensor) !void {
@@ -49,6 +60,15 @@ pub fn Ops(comptime G: type) type {
         }
         fn take(o: *Self, rows: usize, width: usize) !Tensor {
             return o.scratch.take(rows, width, .bf16);
+        }
+        /// The layer's share handoff: the event pair and the columns the GPU tail skips.
+        const AnePending = struct { pair: [2]u64, columns: usize, layer: usize };
+        /// Rows [skip, n) of a projection: the share's GPU tail, packed to width n - skip.
+        fn projectTail(o: *Self, matrix: Model.Matrix, skip: usize, x: Tensor) !Tensor {
+            if (x.width != matrix.params.k or x.kind != .bf16) return error.Qwen4ProjectionShape;
+            const y = try o.take(x.rows, @as(usize, @intCast(matrix.params.n)) - skip);
+            try o.gpu.projectTail(matrix, skip, x, y);
+            return y;
         }
         /// Past `G.projection_rows` rows, row slices: each row has its own kernel blocks (grid y), so slices are exact.
         pub fn project(o: *Self, matrix: Model.Matrix, x: Tensor) !Tensor {
@@ -77,26 +97,30 @@ pub fn Ops(comptime G: type) type {
         pub fn embed(o: *Self, tokens: []const u32, hidden: usize, streams: usize) !Tensor {
             try o.at(.embed);
             const h = try o.take(tokens.len, hidden * streams);
+            const bytes = try std.math.mul(usize, hidden, 2);
             if (o.model.weights.input.buffer) |table| {
-                const bytes = try std.math.mul(usize, hidden, 2);
                 for (tokens, 0..) |token, r| {
                     if (token >= o.model.c.vocab) return error.TokenOutOfRange;
                     for (0..streams) |s| try o.scratch.backend.copy(h.buffer, h.offset + (r * streams + s) * bytes, table, token * bytes, bytes);
                 }
-                try o.note(null, "", "embed", h);
-                o.hidden = h;
-                o.layer_mark = o.scratch.used;
-                return h;
+            } else {
+                // Every stream's copy of every row goes up in one staged write.
+                const rows = try o.host.alloc(u16, try std.math.mul(usize, tokens.len, try std.math.mul(usize, streams, hidden)));
+                defer o.host.free(rows);
+                for (tokens, 0..) |token, r| {
+                    const first = rows[r * streams * hidden ..][0..hidden];
+                    try o.model.weights.lookup(o.model.embedding, token, first, o.problem);
+                    for (1..streams) |s| @memcpy(rows[(r * streams + s) * hidden ..][0..hidden], first);
+                }
+                try o.scratch.backend.write(h.buffer, h.offset, std.mem.sliceAsBytes(rows));
             }
-            // Every stream's copy of every row goes up in one staged write.
-            const rows = try o.host.alloc(u16, try std.math.mul(usize, tokens.len, try std.math.mul(usize, streams, hidden)));
-            defer o.host.free(rows);
-            for (tokens, 0..) |token, r| {
-                const first = rows[r * streams * hidden ..][0..hidden];
-                try o.model.weights.lookup(o.model.embedding, token, first, o.problem);
-                for (1..streams) |s| @memcpy(rows[(r * streams + s) * hidden ..][0..hidden], first);
+            for (o.embed_patches) |pt| {
+                for (0..pt.count) |k| {
+                    const dst_r = pt.dst_row + k;
+                    const src_off = (pt.src_row + k) * bytes;
+                    for (0..streams) |s| try o.scratch.backend.copy(h.buffer, h.offset + (dst_r * streams + s) * bytes, pt.src, src_off, bytes);
+                }
             }
-            try o.scratch.backend.write(h.buffer, h.offset, std.mem.sliceAsBytes(rows));
             try o.note(null, "", "embed", h);
             o.hidden = h;
             o.layer_mark = o.scratch.used;
@@ -151,11 +175,30 @@ pub fn Ops(comptime G: type) type {
             try o.note(o.trace_layer, o.trace_scope, if (injection) "injection" else "low", out);
             return out;
         }
+        pub fn hcDownAct(o: *Self, layer: usize, b: graph.Boundary, normed: Tensor, streams: usize) !?Tensor {
+            if (!@hasDecl(G, "hcnDownAct") or o.trace != null or o.model.c.hidden != 2048) return null;
+            const down = o.hc(layer, b).down;
+            if (!o.gpu.canHcnDownAct(down, normed, streams)) return null;
+            const low = try o.take(normed.rows, 256);
+            try o.gpu.hcnDownAct(down, normed, low);
+            return low;
+        }
+        pub fn hcUpMix(o: *Self, layer: usize, b: graph.Boundary, low: Tensor, normed: Tensor, streams: usize) !?Tensor {
+            if (!@hasDecl(G, "hcnUpMix") or o.trace != null or o.model.c.hidden != 2048) return null;
+            const up = o.hc(layer, b).up;
+            if (!o.gpu.canHcnUpMix(up, low, normed, streams)) return null;
+            const mixed = try o.take(low.rows, o.model.c.hidden);
+            try o.gpu.hcnUpMix(up, low, normed, mixed);
+            return try o.finishMix(mixed);
+        }
         pub fn hcMix(o: *Self, up: Tensor, normed: Tensor, streams: usize) !Tensor {
             if (streams != o.model.c.streams or up.rows != normed.rows or up.width != normed.width) return error.Qwen4HcGeometry;
             const out = try o.take(up.rows, o.model.c.hidden);
             const sums = try o.scratch.take(up.rows, o.model.c.hidden / 32, .f32);
             try o.gpu.hcMix(up, normed, out, sums);
+            return o.finishMix(out);
+        }
+        fn finishMix(o: *Self, out: Tensor) !Tensor {
             try o.note(o.trace_layer, o.trace_scope, "mix", out);
             if (o.taps) |taps| if (o.entered()) |layer| {
                 for (taps.layers, 0..) |tapped, k| if (tapped + 1 == layer) try taps.keep(taps.ptr, k, out);
@@ -179,17 +222,37 @@ pub fn Ops(comptime G: type) type {
         }
         pub fn denseProject(o: *Self, layer: usize, p: graph.Projection, x: Tensor) !Tensor {
             const d = o.model.layers[layer].dense orelse return error.Qwen4ProjectionRole;
-            const out = try o.project(switch (p) {
+            const matrix = switch (p) {
                 .gate => d.gate,
                 .value => d.up,
                 .output => d.down,
                 else => return error.Qwen4ProjectionRole,
-            }, x);
+            };
+            // The ANE owns raw gate/up columns [0,columns); the GPU keeps the tail, fp32 products and down.
+            const out = if (comptime (G.kind == .metal and @hasDecl(G, "has_ane") and G.has_ane)) out: {
+                var columns: usize = 0;
+                if (p == .gate and o.gpu.share != null and x.width == o.model.c.hidden and x.rows > o.share_min_rows and x.rows <= @import("ane_share.zig").width) {
+                    if (try o.gpu.shareStart(layer, x)) |pair| {
+                        o.ane = .{ .pair = pair, .columns = @intCast(o.gpu.share.?.columns), .layer = layer };
+                        columns = o.ane.?.columns;
+                    }
+                } else if (p == .value and o.ane != null and o.ane.?.layer == layer) columns = o.ane.?.columns;
+                break :out try if (columns == 0) o.project(matrix, x) else o.projectTail(matrix, columns, x);
+            } else try o.project(matrix, x);
             try o.note(layer, "mlp", if (p == .value) "up" else @tagName(p), out);
             return out;
         }
         pub fn swiglu(o: *Self, gate: Tensor, up: Tensor) !Tensor {
             if (gate.rows != up.rows or gate.width != up.width) return error.Qwen4DenseShape;
+            if (comptime (G.kind == .metal and @hasDecl(G, "has_ane") and G.has_ane)) {
+                if (o.ane) |pending| {
+                    o.ane = null;
+                    const out = try o.take(gate.rows, gate.width + pending.columns);
+                    try o.gpu.shareMerge(pending.pair, gate, up, out);
+                    try o.note(o.trace_layer, "mlp", "act", out);
+                    return out;
+                }
+            }
             const out = try o.take(gate.rows, gate.width);
             try o.gpu.swiglu(gate, up, out);
             try o.note(o.trace_layer, "mlp", "act", out);
@@ -335,7 +398,16 @@ pub fn Ops(comptime G: type) type {
         pub fn head(o: *Self, x: Tensor) !Tensor {
             try o.at(.head);
             const rows = try o.head_rows.range(x.rows);
-            const y = try o.project(o.model.head, try x.subRows(rows.start, rows.count));
+            const input = try x.subRows(rows.start, rows.count);
+            if (comptime @hasDecl(G, "projectArgmax")) {
+                if (o.fused_argmax) |target| {
+                    if (o.trace == null) {
+                        try o.gpu.projectArgmax(o.scratch, o.model.head, input, target.out_buffer, target.out_offset);
+                        return input;
+                    }
+                }
+            }
+            const y = try o.project(o.model.head, input);
             try o.note(null, "", "head", y);
             return y;
         }
@@ -376,6 +448,7 @@ pub fn Ops(comptime G: type) type {
         pub fn finishLayer(o: *Self, h: Tensor) !void {
             const live = o.hidden orelse return error.Qwen4ResidualMissing;
             if (h.offset != live.offset or h.width != live.width or h.rows != live.rows) return error.Qwen4ResidualMoved;
+            o.ane = null;
             try o.scratch.rewind(o.layer_mark);
             o.finished += 1;
             // A commit every few layers starts the device while later layers encode; the profile makes its own splits.

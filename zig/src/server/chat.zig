@@ -22,6 +22,7 @@ const copy_codec = @import("copy_codec.zig");
 const StopHook = @import("stop_hook.zig").StopHook;
 const engine_refusal = @import("engine_refusal.zig");
 const witness_reply = @import("witness_reply.zig");
+const workspace = @import("workspace.zig");
 const Value = json.Value;
 const Cx = errors.Cx;
 const Allocator = std.mem.Allocator;
@@ -38,6 +39,7 @@ pub const Input = struct {
     messages: Value = .{ .array = &.{} },
     tools: []const Value = &.{},
     prompt: ?Prompt = null,
+    workspace: ?workspace.Request = null,
     max_tokens: ?i64 = null,
     temperature: f64 = 0,
     /// The sampling fields: the request's own (``k in body``), its thinking switches and ``tool_call_required``.
@@ -45,6 +47,7 @@ pub const Input = struct {
     /// This reply's index among the request's ``n`` choices (``choices``); choice 0 keeps the request's seed.
     choice: u32 = 0,
     choices: u32 = 1,
+    choice_seed: ?*server_mod.ChoiceSeed = null,
     /// #2349: the handover scope this request runs in, checked by its token (0: the shared cache).
     scope: u64 = 0,
     /// The reply's id as its client gets it, so the server's lines for the request carry the same id.
@@ -254,8 +257,10 @@ pub const Prepared = struct {
 };
 
 /// Render ``input`` and run every check that can refuse it, before anything reaches the client or the engine.
-pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepared {
+pub fn prepare(srv: *Server, cx: *Cx, initial: Input, gone: anytype) Failure!Prepared {
     const a = cx.a;
+    var input = initial;
+    if (initial.workspace != null and srv.config.compact_at != null) return cx.refuse("workspace completions cannot be used with --compact-at");
     const io = srv.io;
     const received = nowNs(io);
     const f = input.fields;
@@ -269,6 +274,14 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     if (preparing) _ = srv.preparing.fetchAdd(1, .acq_rel);
     errdefer srv.release(preparing, null);
     if (gone.check()) return error.Cancelled;
+    var pending: ?workspace.Pending = null;
+    defer if (pending) |*p| p.deinit();
+    if (input.workspace) |*call| {
+        const base = if (call.op == .warm) "" else input.prompt.?.text;
+        pending = try workspace.resolve(srv, cx, call.*, base, gone);
+        call.revision = pending.?.revision;
+        input.prompt = .{ .ids = pending.?.revision.manifest.prompt };
+    }
     // a continued final message thinks only when the request turns thinking on: the server's default is off for it
     const thinking = input.prompt == null and (fields_mod.flag(f, "enable_thinking") orelse (srv.config.enable_thinking and !input.prefill));
     const instruct = input.prompt == null and !thinking and !input.own; // a client's chat with thinking off may take --instruct-sampling's set
@@ -280,6 +293,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     cx.template_fields = f;
     try srv.admitToolChoice(cx, f, input.tools.len > 0); // before the prompt renders: nothing to undo
     const rendered = try prompt_mod.prepare(srv, cx, input, thinking, effort);
+    try @import("prompt_budget.zig").ids(cx, rendered.ids.len);
     if (gone.check()) return error.Cancelled;
     if (rendered.ids.len == 0) return cx.refuse("rendered prompt is empty");
     const window: i64 = srv.info.context_window;
@@ -295,7 +309,11 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
     if (system_len > 0) for ([_]i64{ @as(i64, @intCast(system_len)) - 2048, @as(i64, @intCast(system_len)) - 512, @intCast(system_len) }) |cut| {
         if (cut >= 512) try shared.append(a, @intCast(cut));
     };
-    var sampling = try srv.resolveSampling(cx, f, input.temperature, rendered.ids, instruct);
+    if (input.workspace) |call| if (call.revision) |revision| {
+        if (revision.manifest.base_prefix_end > 0) try shared.append(a, revision.manifest.base_prefix_end);
+        for (revision.manifest.files) |file| try shared.append(a, file.prompt_end);
+    };
+    var sampling = try srv.resolveChoiceSampling(cx, f, input.temperature, rendered.ids, instruct, input.choice_seed);
     if (sampling) |*s| s.seed = @import("choices.zig").seedOf(s.seed, input.choice); // choice 0: the seed as is
     const draft_field = f.get("draft");
     const drafts = srv.config.use_drafts and !(draft_field != null and draft_field.? == .bool and !draft_field.?.bool);
@@ -371,6 +389,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
         break :blk received + @as(i96, @intFromFloat(s * std.time.ns_per_s));
     } else null;
     if (input.trace) |trace| trace.prepared(&request, thinking, effort);
+    if (pending) |*p| try workspace.commit(cx, p, gone);
     return .{ .input = input, .request = request, .prompt_len = rendered.ids.len, .received = received, .thinking = thinking, .reasoning = reasoning, .effort = effort, .sampled = sampling != null, .drafts = drafts, .token_ids = fields_mod.flag(f, "return_token_ids") orelse false, .stops = stops_opt, .preparing = preparing, .frames = rendered.frames, .deadline_ns = deadline };
 }
 
@@ -444,6 +463,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
             srv.inflight.maybeEnqueueExchange(ex.prev_assistant, ex.user, input.fields);
         }
     }
+    if (input.workspace) |call| if (call.revision) |revision| try workspace.metadata(a, &reply, revision);
     return reply;
 }
 

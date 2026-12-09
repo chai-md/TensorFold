@@ -1,10 +1,10 @@
 //! ERNIE 5.5 on the lane core at one rank: lanes.Backend over model.zig, a stream a launch, a window of copied drafts.
 const std = @import("std");
 const cuda = @import("cuda");
-const core = @import("core");
 const lanes = @import("lanes");
 const model = @import("model.zig");
 const snap = @import("snap.zig");
+const tp = @import("tp.zig");
 
 const be = lanes.backend;
 const Stream = lanes.Stream;
@@ -20,7 +20,10 @@ const Lane = struct {
     verified: usize = 0, // the last verify window's rows, until keep rolls it back
     fill: ?usize = 0, // the prompt rows fed while its pass runs; null once the prompt is in
     last: DeviceBuffer, // fp32 [vocab]: the last fed row's MultiMax logits
-    rule: ?DeviceBuffer = null, // cuda.sample.Rule; null: greedy
+    sampling: ?lanes.Sampling = null, // a temperature above 0; null: greedy
+    tap: ?DeviceBuffer = null, // with a drafter's taps: a window's rows (the last verify's, or the prompt's last)
+    held: struct { start: u64 = 0, rows: u64 = 0 } = .{}, // the positions `tap` holds
+    id: u64 = 0, // the other rank's stream for it
 };
 
 pub const Ernie = struct {
@@ -28,41 +31,27 @@ pub const Ernie = struct {
     m: *model.Model,
     max_streams: u32,
     lanes: std.AutoHashMapUnmanaged(*Stream, Lane) = .empty,
-    sample: cuda.Module,
-    draws: cuda.sample.Draws,
-    logits16: DeviceBuffer, // bf16 [vocab]: a sampled draw's logits
-    meta: DeviceBuffer, // i32 [4]: a draw's position minus one
-    tok: DeviceBuffer, // u32: a sampled draw's token
     host: []f32, // fp32 [vocab]: a draw's logits on the host
-    host16: []u16,
     drawn: [ring]u32 = undefined,
     next: u64 = 0,
+    fed: ?*Stream = null, // the stream whose prompt rows the model's taps hold (none after a verify)
+    link: ?*tp.Session = null, // rank 0 of two: each model call's op, sent first, the other rank replays
+    words: std.ArrayList(i64) = .empty,
+    opened: u64 = 0, // lanes opened: a lane's id
+    kept: u64 = 0, // states kept: a kept state's id
+    costs: [model.window_rows]lanes.config.Cost = undefined, // a verify window's ms by its rows (measure)
+    timed: usize = 0,
 
     pub fn init(gpa: std.mem.Allocator, m: *model.Model, max_streams: u32) !Ernie {
-        const v: usize = m.w.config.vocab;
-        var mod = try cuda.Module.load(m.d, cuda.kernels.sample);
-        errdefer mod.unload();
-        var logits16 = try DeviceBuffer.alloc(m.d, v * 2);
-        errdefer logits16.free();
-        var meta = try DeviceBuffer.alloc(m.d, 16);
-        errdefer meta.free();
-        var tok = try DeviceBuffer.alloc(m.d, 4);
-        errdefer tok.free();
-        const host = try gpa.alloc(f32, v);
-        errdefer gpa.free(host);
-        return .{ .gpa = gpa, .m = m, .max_streams = max_streams, .sample = mod, .draws = try cuda.sample.Draws.resolve(mod), .logits16 = logits16, .meta = meta, .tok = tok, .host = host, .host16 = try gpa.alloc(u16, v) };
+        return .{ .gpa = gpa, .m = m, .max_streams = max_streams, .host = try gpa.alloc(f32, m.w.config.vocab) };
     }
 
     pub fn deinit(x: *Ernie) void {
         var it = x.lanes.iterator();
         while (it.next()) |e| x.drop(e.value_ptr);
         x.lanes.deinit(x.gpa);
-        x.logits16.free();
-        x.meta.free();
-        x.tok.free();
+        x.words.deinit(x.gpa);
         x.gpa.free(x.host);
-        x.gpa.free(x.host16);
-        x.sample.unload();
         x.* = undefined;
     }
 
@@ -70,21 +59,76 @@ pub const Ernie = struct {
         return .{ .ptr = x, .vtable = &vtable };
     }
 
-    const vtable: be.Backend.VTable = .{ .prefill = prefill, .prefill_step = prefillStep, .cancel_prefill = cancelPrefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true };
+    const vtable: be.Backend.VTable = .{ .prefill = prefill, .prefill_step = prefillStep, .cancel_prefill = cancelPrefill, .first = first, .queue = queue, .read = read, .verify = verify, .keep = keep, .draft = draft, .release = release, .reports_fill = true, .prepare_features = prepareFeatures, .features = features, .prefill_features = prefillFeatures };
 
     /// The round loop's facts: no draft head, windows of the lane core's copies, each stream its own round.
     pub fn facts(x: *const Ernie) lanes.Model {
-        return .{ .exact_width = @intCast(x.m.heads()), .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = false, .max_streams = x.max_streams };
+        return .{ .exact_width = @intCast(x.m.heads()), .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = false, .max_streams = x.max_streams, .window_costs = x.costs[0..x.timed] };
+    }
+
+    /// Each window's ms by its rows after a prompt chunk on a throwaway stream (and the other rank's): the second run.
+    pub fn measure(x: *Ernie, io: std.Io) !void {
+        const n = x.m.heads();
+        const p = x.m.rows;
+        const ids = try x.gpa.alloc(u32, p + n);
+        defer x.gpa.free(ids);
+        for (ids, 0..) |*t, i| t.* = @intCast(i * 7919 % x.m.w.config.vocab);
+        var o = try x.openStream(p + n);
+        defer x.close(&o.st, o.id);
+        try x.tell(.{ .feed = .{ .id = o.id, .ids = ids[0..p] } });
+        try x.m.feed(&o.st, ids[0..p]);
+        for (1..n + 1) |w| for (0..2) |run| {
+            try x.m.s.synchronize();
+            const t0 = std.Io.Clock.awake.now(io);
+            try x.tell(.{ .window = .{ .id = o.id, .ids = ids[p..][0..w] } });
+            try x.m.feedWindow(&o.st, ids[p..][0..w]);
+            try x.m.s.synchronize();
+            const ms = @as(f64, @floatFromInt(t0.durationTo(std.Io.Clock.awake.now(io)).toNanoseconds())) / 1e6;
+            if (run == 1) x.costs[w - 1] = .{ .width = @intCast(w), .ms = ms };
+            try x.tell(.{ .rewind = .{ .id = o.id, .len = p } });
+            try x.m.rewind(&o.st, p);
+        };
+        x.timed = n;
+    }
+
+    /// A model stream of `cap` positions here and on the other rank, and its id; a refusal on either is both ranks'.
+    fn openStream(x: *Ernie, cap: usize) !struct { st: model.Stream, id: u64 } {
+        x.opened += 1;
+        try x.tell(.{ .open = .{ .id = x.opened, .cap = cap } });
+        var st = x.m.openFor(cap);
+        if (!try x.agree(if (st) |_| true else |_| false)) {
+            if (st) |*v| x.m.close(v) else |e| return e;
+            return error.LaneMemory;
+        }
+        return .{ .st = st catch unreachable, .id = x.opened };
     }
 
     fn self(ptr: *anyopaque) *Ernie {
         return @ptrCast(@alignCast(ptr));
     }
 
+    /// `c` to the other rank, when there is one (it replays it as this rank runs it).
+    fn tell(x: *Ernie, c: tp.Call) !void {
+        const link = x.link orelse return;
+        try tp.encode(x.gpa, c, &x.words);
+        try link.send(x.words.items);
+    }
+
+    /// Whether `ok` on both ranks (this one's alone).
+    fn agree(x: *Ernie, ok: bool) !bool {
+        const link = x.link orelse return ok;
+        return link.agree(x.m.s, ok);
+    }
+
+    fn close(x: *Ernie, st: *model.Stream, id: u64) void {
+        x.tell(.{ .close = .{ .id = id } }) catch {};
+        x.m.close(st);
+    }
+
     fn drop(x: *Ernie, l: *Lane) void {
-        x.m.close(&l.st);
+        x.close(&l.st, l.id);
         l.last.free();
-        if (l.rule) |*r| r.free();
+        if (l.tap) |*t| t.free();
     }
 
     /// The model's last logits into the lane's own row (the model's are overwritten by the next stream's feed).
@@ -94,30 +138,38 @@ pub const Ernie = struct {
         try x.m.d.check(x.m.d.api.cuMemcpy2DAsync_v2(&p, x.m.s.handle), "cuMemcpy2DAsync");
     }
 
-    /// A token from `logits` at `position` into the ring: the argmax when greedy, else sample.cu's keyed draw.
+    /// A token from `logits` at `position` into the ring, drawn from the fp32 row on the host (`draw`).
     fn drawAt(x: *Ernie, l: *const Lane, logits: DeviceBuffer, position: u64) !u64 {
-        // cc-defer: a draw reads the logits back (argmax, bf16 on the host); on the device when a 201,216 vocab costs
+        // cc-defer: a draw reads the fp32 row back and draws on the host; on the device when a 201,216 vocab costs
         try x.m.s.synchronize();
+        try x.m.checkPeer();
         try logits.download(0, std.mem.sliceAsBytes(x.host));
-        for (x.host) |f| if (!std.math.isFinite(f)) return error.NonFiniteLogits;
-        var token: u32 = 0;
-        if (l.rule) |rule| {
-            for (x.host16, x.host) |*h, f| h.* = core.bf16_round.bits(f);
-            try x.logits16.upload(0, std.mem.sliceAsBytes(x.host16));
-            const meta = [4]i32{ @intCast(position - 1), 0, 0, 0 };
-            try x.meta.upload(0, std.mem.asBytes(&meta));
-            try x.draws.draw(x.m.s, x.logits16.ptr, x.host.len, rule.ptr, x.meta.ptr, 0, x.tok.ptr, 1, null, null);
-            try x.m.s.synchronize();
-            try x.tok.download(0, std.mem.asBytes(&token));
-        } else {
-            for (x.host, 0..) |f, i| if (f > x.host[token]) {
-                token = @intCast(i);
-            };
-        }
+        const token = try draw(x.gpa, x.host, l.sampling, position);
         const h = x.next;
         x.drawn[@intCast(h % ring)] = token;
         x.next += 1;
         return h;
+    }
+
+    /// One fp32 row's token: its first largest, or sample.cu's keyed draw at `position` (lanes.gpu_full) on that row.
+    pub fn draw(gpa: std.mem.Allocator, row: []f32, sampling: ?lanes.Sampling, position: u64) !u32 {
+        for (row) |*f| {
+            if (!std.math.isFinite(f.*)) return error.NonFiniteLogits;
+            if (f.* == 0) f.* = 0; // -0 as +0: the draw orders by sign bit, the first largest does not
+        }
+        const s = sampling orelse {
+            var token: u32 = 0;
+            for (row, 0..) |f, i| if (f > row[token]) {
+                token = @intCast(i);
+            };
+            return token;
+        };
+        return lanes.gpu_full.draw(gpa, row, s, @intCast(position), null);
+    }
+
+    /// The positions a stream opens for: its prompt and reply, and a verify window's drafts past them.
+    pub fn positions(prompt: usize, max_new: usize) usize {
+        return prompt + max_new + model.window_rows - 1;
     }
 
     /// A stream's lane, its state and its rule, before any prompt row: from a kept state when it restores.
@@ -125,39 +177,66 @@ pub const Ernie = struct {
         if (x.lanes.contains(s)) return error.StreamOpen;
         if (x.lanes.count() >= x.max_streams) return error.NoFreeSlot;
         s.cached = 0;
-        // its prompt and reply: on a pool, those positions' pages (LaneMemory when they are not free yet)
-        var l: Lane = .{ .st = try x.m.openFor(s.prompt_len + s.max_new), .last = undefined };
-        errdefer x.m.close(&l.st);
+        const cap = positions(s.prompt_len, s.max_new);
+        if (cap > x.m.store.positions) return error.PromptTooLong;
+        // on a pool, those positions' pages (LaneMemory when they are not free yet)
+        const o = try x.openStream(cap);
+        var l: Lane = .{ .st = o.st, .last = undefined, .id = o.id };
+        errdefer x.close(&l.st, l.id);
         l.last = try DeviceBuffer.alloc(x.m.d, @as(usize, x.m.w.config.vocab) * 4);
         errdefer l.last.free();
-        if (cuda.sample.ruleFor(s.sampling)) |r| l.rule = try DeviceBuffer.fromHost(x.m.d, std.mem.asBytes(&r));
-        errdefer if (l.rule) |*r| r.free();
+        if (s.sampling) |t| if (t.temperature > 0) {
+            l.sampling = t;
+        };
+        if (x.m.taps) |t| l.tap = try DeviceBuffer.alloc(x.m.d, model.window_rows * t.rowBytes());
+        errdefer if (l.tap) |*t| t.free();
         try x.lanes.put(x.gpa, s, l);
+        errdefer _ = x.lanes.remove(s);
         const lp = x.lanes.getPtr(s).?;
-        if (s.reuse.saved) |p| x.restoreKept(s, lp, @ptrCast(@alignCast(p)));
+        if (s.reuse.saved) |p| try x.restoreKept(s, lp, @ptrCast(@alignCast(p)));
         s.fill_at.store(@intCast(lp.fill.?), .monotonic);
         return lp;
     }
 
     /// The prompt's first `k.at` rows from a kept state (a prefix short of the whole prompt), else from 0.
-    fn restoreKept(x: *Ernie, s: *Stream, l: *Lane, k: *const snap.Saved) void {
+    fn restoreKept(x: *Ernie, s: *Stream, l: *Lane, k: *const snap.Saved) !void {
         if (k.at != s.reuse.at or k.at >= s.prompt().len) {
             s.reuse_failed = true;
             return;
         }
-        snap.restore(x.gpa, x.m, &l.st, k) catch |e| {
+        try x.tell(.{ .restore = .{ .id = l.id, .sid = k.id } });
+        const got = snap.restore(x.gpa, x.m, &l.st, k);
+        // either rank's failed restore: both prefill the prompt from 0
+        if (!try x.agree(if (got) |_| true else |_| false)) {
+            l.st.len = 0;
             s.reuse_failed = true;
-            s.reuse_error = e;
+            if (got) |_| {} else |e| s.reuse_error = e;
             return;
-        };
+        }
         l.fill = k.at;
         s.cached = @intCast(k.at);
     }
 
-    /// The stream's first `at` positions on the host, for a later prompt that starts with them (snap.drop frees).
+    /// The stream's first `at` positions on the host, for a later prompt that starts with them (dropKept frees).
     pub fn save(x: *Ernie, s: *Stream, at: usize) !*snap.Saved {
         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
-        return snap.save(x.gpa, x.m, &l.st, at);
+        x.kept += 1;
+        try x.tell(.{ .save = .{ .id = l.id, .at = at, .sid = x.kept } });
+        const k = snap.save(x.gpa, x.m, &l.st, at);
+        // a state either rank could not keep is neither's
+        if (!try x.agree(if (k) |_| true else |_| false)) {
+            snap.drop(x.gpa, k catch |e| return e);
+            return error.PeerNotKept;
+        }
+        const got = k catch unreachable;
+        got.id = x.kept;
+        return got;
+    }
+
+    /// A kept state gone, here and on the other rank.
+    pub fn dropKept(x: *Ernie, k: *snap.Saved) void {
+        if (k.id != 0) x.tell(.{ .drop = .{ .sid = k.id } }) catch {};
+        snap.drop(x.gpa, k);
     }
 
     /// The prompt's next rows, `max_rows` at most (0: the model's chunk); true once its last row is in.
@@ -168,12 +247,16 @@ pub const Ernie = struct {
             s.keepInterruptedPrefill(@intCast(at));
             return error.Cancelled;
         }
-        var end = @min(p.len, at + (if (max_rows == 0) x.m.rows else max_rows));
+        const step: usize = if (max_rows == 0) x.m.rows else max_rows;
+        // with a drafter's taps, a step is one call: the model holds its rows' taps until the next call
+        var end = @min(p.len, at + if (x.m.taps != null) @min(step, x.m.rows) else step);
         for (s.reuse.marks) |mk| if (mk > at and mk < end) {
             end = mk; // the pass cuts a chunk at each mark
             break;
         };
+        try x.tell(.{ .feed = .{ .id = l.id, .ids = p[at..end] } });
         try x.m.feed(&l.st, p[at..end]);
+        x.fed = s;
         s.fill_at.store(@intCast(end), .monotonic);
         if (s.reuse.hook) |hk| if (std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(end)) != null) {
             try x.m.s.synchronize();
@@ -184,9 +267,20 @@ pub const Ernie = struct {
             return false;
         }
         try x.keepLast(l);
+        try x.holdTaps(l, p.len - 1, 1); // the prompt's last row: the drafter asks for it at the first draft
         l.len = p.len;
         l.fill = null;
         return true;
+    }
+
+    /// The model's taps of positions [start, start + n) into the lane's rows (the next call overwrites the model's).
+    fn holdTaps(x: *Ernie, l: *Lane, start: u64, n: usize) !void {
+        const t = x.m.taps orelse return;
+        const src = t.row(@intCast(start)) orelse return error.RowsNotHeld;
+        const w = n * t.rowBytes();
+        const p: cuda.abi.Memcpy2D = .{ .src = src, .src_pitch = w, .dst = l.tap.?.ptr, .dst_pitch = w, .width = w, .height = 1 };
+        try x.m.d.check(x.m.d.api.cuMemcpy2DAsync_v2(&p, x.m.s.handle), "cuMemcpy2DAsync");
+        l.held = .{ .start = start, .rows = n };
     }
 
     fn prefill(ptr: *anyopaque, s: *Stream) anyerror!void {
@@ -241,7 +335,10 @@ pub const Ernie = struct {
             for (w.positions, 0..) |p, r| if (p != l.len + r + 1) return error.PositionMismatch;
             ids[0] = w.pending;
             @memcpy(ids[1..n], w.tokens);
+            try x.tell(.{ .window = .{ .id = l.id, .ids = ids[0..n] } });
             try x.m.feedWindow(&l.st, ids[0..n]);
+            x.fed = null;
+            try x.holdTaps(l, l.len, n);
             l.len += n;
             l.verified = n;
             @memcpy(o.drafts, w.tokens);
@@ -263,9 +360,57 @@ pub const Ernie = struct {
         }
         for (windows, paths) |w, path| {
             const l = x.lanes.getPtr(w.stream).?;
+            // the kept rows' taps stay
+            if (l.held.start == l.len - l.verified) l.held.rows = @min(l.held.rows, path.len);
             l.len -= l.verified - path.len;
+            try x.tell(.{ .rewind = .{ .id = l.id, .len = l.len } });
             try x.m.rewind(&l.st, @intCast(l.len));
             l.verified = 0;
+        }
+    }
+
+    /// A drafter's taps from here on (model.tap), before any stream opens: each lane then holds a window of them.
+    fn prepareFeatures(ptr: *anyopaque, taps: []const u32) anyerror!void {
+        const x = self(ptr);
+        if (x.m.taps == null and x.lanes.count() > 0) return error.StreamsOpen;
+        try x.m.tap(taps);
+    }
+
+    /// Taps of rows [start, start + count): the lane's window, else the model's of this stream's last prompt call.
+    fn features(ptr: *anyopaque, s: *Stream, taps: []const u32, start: u64, count: u32) anyerror!be.Features {
+        const x = self(ptr);
+        const t = x.m.taps orelse return error.TapsNotPrepared;
+        if (!t.same(taps)) return error.TapsNotPrepared;
+        const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
+        const rb = t.rowBytes();
+        const view: be.Features = .{ .buffer = 0, .rows = count, .row_bytes = @intCast(rb), .space = .device, .dtype = .bf16 };
+        if (count == 0) return error.RowsNotHeld;
+        if (start >= l.held.start and start + count <= l.held.start + l.held.rows) {
+            var v = view;
+            v.buffer, v.offset = .{ l.tap.?.ptr, (start - l.held.start) * rb };
+            return v;
+        }
+        if (x.fed == s) if (t.row(@intCast(start))) |row| if (start + count <= t.start + t.rows) {
+            var v = view;
+            v.buffer = row;
+            return v;
+        };
+        return error.RowsNotHeld;
+    }
+
+    /// The prompt's pass, a call a chunk, each chunk's taps to `sink` as the call makes them.
+    fn prefillFeatures(ptr: *anyopaque, s: *Stream, taps: []const u32, sink: be.FeatureSink) anyerror!void {
+        const x = self(ptr);
+        const t = x.m.taps orelse return error.TapsNotPrepared;
+        if (!t.same(taps)) return error.TapsNotPrepared;
+        const l = try x.opening(s);
+        errdefer release(x, s);
+        while (true) {
+            const at = l.fill.?;
+            const done = try x.chunk(s, l, 0);
+            const end = if (done) s.prompt().len else l.fill.?;
+            try sink.take(sink.ptr, s, try features(x, s, taps, at, @intCast(end - at)), at);
+            if (done) return;
         }
     }
 

@@ -4,6 +4,7 @@ const cfg = @import("config.zig");
 const qsa = @import("cuda_attention.zig");
 pub const Backend = enum { metal, cuda, vulkan };
 pub fn check(c: *const cfg.Config, backend: Backend, p: *cfg.Problem) !qsa.Geometry {
+    if (c.quant.mode == .exl3 and backend != .cuda and backend != .metal) return p.reject("EXL3 backend");
     if (c.streams < 2 or c.streams > 8) return p.reject("hc_count");
     if (c.hidden == 0 or c.hidden % 256 != 0 or c.hidden > std.math.maxInt(i32) / (128 * c.streams)) return p.reject("hidden_size");
     if (c.key_dim != 128) return p.reject("linear_key_head_dim");
@@ -42,11 +43,14 @@ pub const Options = struct {
     shared_pool: bool = false,
     mapped: ?@import("mapped_admission.zig").Request = null,
     loops: ?u32 = null,
+    ane_columns: u32 = 0,
 };
 pub fn maxBatchRows(o: Options) !usize {
     return @min(@as(usize, 128), try std.math.mul(usize, o.window, o.streams));
 }
 pub const Plan = struct {
+    /// fp16 program weights plus input/output planes for the opted-in ANE share.
+    ane: u64 = 0,
     rows: usize,
     scratch: usize,
     state: usize,
@@ -76,13 +80,14 @@ pub const Plan = struct {
             if (kind == .indexed_attention) break true;
         } else false;
         const auxiliary: usize = if (indexed) try std.math.mul(usize, 3 + c.rotary / 2, 4) else 0;
-        const total = try std.math.add(u64, auxiliary, try std.math.add(u64, weights, try std.math.add(u64, scratch, slots)));
+        const ane: u64 = if (backend == .metal and o.ane_columns != 0) try @import("ane_share.zig").totalBytes(c, o.ane_columns, @import("ane_policy.zig").build_runtime_overhead) else 0;
+        const total = try std.math.add(u64, auxiliary, try std.math.add(u64, ane, try std.math.add(u64, weights, try std.math.add(u64, scratch, slots))));
         const admitted = try std.math.add(u64, total, if (o.shared_pool) o.embedding.pinned else 0);
         if (admitted > o.budget or o.embedding.pinned > o.pinned_budget) {
             @import("input_embedding.zig").refusal(p, o.embedding, admitted, o.budget, o.pinned_budget);
             return error.Qwen4PathDoesNotFit;
         }
-        return .{ .rows = rows, .scratch = scratch, .state = state, .last_logits = logits, .auxiliary = auxiliary, .weights = weights, .device = total, .embedding = o.embedding };
+        return .{ .ane = ane, .rows = rows, .scratch = scratch, .state = state, .last_logits = logits, .auxiliary = auxiliary, .weights = weights, .device = total, .embedding = o.embedding };
     }
 };
 
@@ -111,7 +116,8 @@ pub fn scratchBytes(c: *const cfg.Config, g: qsa.Geometry, backend: Backend, s: 
         const count = try std.math.mul(usize, try std.math.mul(usize, @min(s.streams, s.rows), tail), c.wide());
         scratch = try std.math.add(usize, scratch, try std.math.mul(usize, count, 2));
     }
-    const call: qsa.Call = .{ .rows = s.call_rows, .start = 0, .capacity = s.capacity, .eps = c.eps };
+    // Reserve the largest live-context workspace; an early short prompt must not undercharge later decode.
+    const call: qsa.Call = .{ .rows = s.call_rows, .start = s.capacity -| s.call_rows, .capacity = s.capacity, .eps = c.eps };
     if (backend != .cuda) {
         const z = try @import("metal_attention.zig").sizes(g, call);
         for ([_]usize{ 6, 7, 10, 13, 14, 15, 16, 17 }) |i| scratch = try std.math.add(usize, scratch, try std.math.add(usize, z.bytes[i], 15));

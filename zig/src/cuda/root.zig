@@ -30,6 +30,7 @@ pub const Config = launch.Config;
 pub const Dim3 = launch.Dim3;
 pub const graph = @import("graph.zig");
 pub const cublaslt = @import("cublaslt.zig");
+pub const one_row = @import("one_row.zig");
 pub const nccl = @import("nccl.zig");
 pub const roce = @import("roce.zig");
 pub const roce_pair_rule = @import("roce_pair_rule.zig");
@@ -51,6 +52,7 @@ pub const nvfp4 = @import("nvfp4.zig");
 pub const segments = @import("segments.zig");
 pub const grouped = @import("grouped.zig");
 pub const qlinear = @import("qlinear.zig");
+pub const volta_affine = @import("volta_affine.zig");
 pub const w4a8 = @import("w4a8.zig");
 pub const norms = @import("norms.zig");
 pub const embed_rows = @import("embed_rows.zig");
@@ -87,6 +89,7 @@ pub const sparse_attention = @import("sparse_attention.zig");
 pub const topk_rows = @import("topk_rows.zig");
 pub const sparse_index = @import("sparse_index.zig");
 pub const sparse_rows = @import("sparse_rows.zig");
+pub const sparse_pool = @import("sparse_pool.zig");
 pub const window_attention = @import("window_attention.zig");
 pub const moe_glue = @import("moe_glue.zig");
 pub const mla = @import("mla.zig");
@@ -112,6 +115,7 @@ pub const graph_cache = @import("graph_cache.zig");
 pub const keyed_graph = @import("keyed_graph.zig");
 
 test {
+    _ = one_row;
     _ = priority_copies;
     _ = nccl;
     _ = @import("p2p_nvml.zig");
@@ -190,6 +194,7 @@ test {
     _ = @import("topk_rows.zig");
     _ = @import("sparse_index.zig");
     _ = @import("sparse_rows.zig");
+    _ = @import("sparse_pool.zig");
     _ = @import("window_attention.zig");
     _ = @import("moe_glue.zig");
     _ = @import("mla.zig");
@@ -245,6 +250,7 @@ test {
 
 test {
     _ = @import("prefill_attribution_test.zig");
+    _ = volta_affine;
 }
 
 pub const myelin = @import("myelin/root.zig");

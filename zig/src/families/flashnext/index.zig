@@ -44,6 +44,35 @@ pub const Refusal = struct {
     }
 };
 
+/// Backend admission rules; defaults keep Metal rules while HIP adds HF nested and FP8 PLE support.
+pub const Policy = struct {
+    allow_hf_nested: bool = false,
+    allow_optional_mtp: bool = false,
+    require_quantized_ple: bool = false,
+    allow_fp8_ple: bool = false,
+    allow_bf16_ple: bool = false,
+    tfq6_moe: bool = false,
+    allow_nvfp4_experts: bool = false,
+};
+
+const hip_policy: Policy = .{
+    .allow_hf_nested = true,
+    .allow_optional_mtp = true,
+    .require_quantized_ple = true,
+    .allow_fp8_ple = true,
+    .allow_nvfp4_experts = true,
+};
+const hip_tfq6_policy: Policy = .{
+    .allow_hf_nested = true,
+    .allow_optional_mtp = true,
+    .require_quantized_ple = true,
+    .allow_fp8_ple = true,
+    .allow_bf16_ple = true,
+    .tfq6_moe = true,
+};
+
+/// How a checkpoint stores routed MoE experts: stacked MLX `switch_mlp` or per-expert ModelOpt NVFP4.
+pub const ExpertLayout = enum { switch_mlx, per_expert_nvfp4 };
 /// The index walk; `Runtime` is widths.Widths when each matrix's width is checked, void when only names are.
 fn Check(comptime Runtime: type) type {
     return struct {
@@ -52,7 +81,15 @@ fn Check(comptime Runtime: type) type {
         names: usize = 0,
         runtime: ?*const Runtime = null,
         refusal: ?*Refusal = null,
-        top_level: bool = false,
+        policy: Policy = .{},
+        legacy: bool = true,
+        fp8_ple: ?bool = null,
+        bf16_replicated_elems: u64 = 0,
+        bf16_split_elems: u64 = 0,
+        bf16_kv_elems: u64 = 0,
+        bf16_shared_elems: u64 = 0,
+        quant_format: @import("config.zig").QuantFormat = .mlx,
+        expert_layout: ?ExpertLayout = null,
 
         fn take(c: *C, name: []const u8) !void {
             if (c.map.get(name) == null) return error.MissingFlashTensor;
@@ -64,7 +101,8 @@ fn Check(comptime Runtime: type) type {
             try c.take(try std.fmt.bufPrint(&buf, "{s}.{s}", .{ stem, suffix }));
         }
 
-        fn matrix(c: *C, stem: []const u8) !void {
+        /// Validates a matrix stem and returns true when stored unquantized (no MLX scales/biases).
+        fn matrix(c: *C, stem: []const u8) !bool {
             try c.part(stem, "weight");
             var buf: [256]u8 = undefined;
             const scales = c.map.get(try std.fmt.bufPrint(&buf, "{s}.scales", .{stem})) != null;
@@ -80,73 +118,172 @@ fn Check(comptime Runtime: type) type {
                 };
                 try c.part(stem, "scales");
                 try c.part(stem, "biases");
+                return false;
+            }
+            return true;
+        }
+
+        fn proj(c: *C, stem: []const u8, suffix: []const u8, bucket: ?*u64, elems: u64) !void {
+            var buf: [256]u8 = undefined;
+            if (try c.matrix(try std.fmt.bufPrint(&buf, "{s}.{s}", .{ stem, suffix }))) {
+                if (bucket) |b| b.* += elems;
             }
         }
 
-        fn proj(c: *C, stem: []const u8, suffix: []const u8) !void {
-            var buf: [256]u8 = undefined;
-            try c.matrix(try std.fmt.bufPrint(&buf, "{s}.{s}", .{ stem, suffix }));
-        }
-
-        fn hc(c: *C, stem: []const u8, inject: bool) !void {
+        fn hc(c: *C, cfg: *const Config, stem: []const u8, inject: bool) !void {
+            const wide: u64 = try cfg.wide();
             try c.part(stem, "hc_norm.weight");
-            for ([_][]const u8{ "input_mix_weight_down", "input_mix_weight_up" }) |suffix| try c.proj(stem, suffix);
+            for ([_][]const u8{ "input_mix_weight_down", "input_mix_weight_up" }) |suffix| {
+                try c.proj(stem, suffix, &c.bf16_replicated_elems, @as(u64, cfg.hc_lowrank) * wide);
+            }
             if (inject) {
-                if (c.top_level) {
+                const inj_elems = @as(u64, cfg.hc_count) * wide;
+                if (!c.legacy) {
                     var buf: [256]u8 = undefined;
-                    const has_inject = c.map.get(try std.fmt.bufPrint(&buf, "{s}.block_inject_weight.weight", .{stem})) != null or
+                    const has_inject =
+                        c.map.get(try std.fmt.bufPrint(&buf, "{s}.block_inject_weight.weight", .{stem})) != null or
                         c.map.get(try std.fmt.bufPrint(&buf, "{s}.block_inject_weight.scales", .{stem})) != null or
                         c.map.get(try std.fmt.bufPrint(&buf, "{s}.block_inject_weight.biases", .{stem})) != null;
-                    if (has_inject) try c.proj(stem, "block_inject_weight");
-                } else try c.proj(stem, "block_inject_weight");
+                    if (has_inject) try c.proj(stem, "block_inject_weight", &c.bf16_replicated_elems, inj_elems);
+                } else try c.proj(stem, "block_inject_weight", &c.bf16_replicated_elems, inj_elems);
             }
         }
 
-        fn layer(c: *C, stem: []const u8, kind: @import("config.zig").Kind, tfq3_routed: bool) !void {
+        fn nvfp4Matrix(c: *C, stem: []const u8) !void {
+            try c.part(stem, "weight");
+            try c.part(stem, "weight_scale");
+            try c.part(stem, "weight_scale_2");
+        }
+
+        fn layer(c: *C, cfg: *const Config, stem: []const u8, kind: @import("config.zig").Kind, tfq3_routed: bool) !void {
+            const d: u64 = cfg.hidden;
             var buf: [256]u8 = undefined;
-            for ([_][]const u8{ "attn_hyper_connection", "mlp_hyper_connection" }) |suffix| try c.hc(try std.fmt.bufPrint(&buf, "{s}.{s}", .{ stem, suffix }), true);
-            for ([_][]const u8{ "mlp.gate", "mlp.shared_expert_gate", "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj" }) |suffix| try c.proj(stem, suffix);
-            if (!tfq3_routed) {
-                for ([_][]const u8{ "mlp.switch_mlp.gate_proj", "mlp.switch_mlp.up_proj", "mlp.switch_mlp.down_proj" }) |suffix| try c.proj(stem, suffix);
+            for ([_][]const u8{ "attn_hyper_connection", "mlp_hyper_connection" }) |suffix| {
+                try c.hc(cfg, try std.fmt.bufPrint(&buf, "{s}.{s}", .{ stem, suffix }), true);
+            }
+            try c.proj(stem, "mlp.gate", null, 0);
+            try c.proj(stem, "mlp.shared_expert_gate", if (c.policy.tfq6_moe) null else &c.bf16_shared_elems, d);
+            if (!c.policy.tfq6_moe) {
+                for ([_][]const u8{ "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj" }) |s|
+                    try c.proj(stem, s, &c.bf16_shared_elems, @as(u64, cfg.shared_width) * d);
+                if (!tfq3_routed) {
+                    const is_nvfp4 = c.policy.allow_nvfp4_experts and c.quant_format == .modelopt_nvfp4;
+                    c.expert_layout = if (is_nvfp4) .per_expert_nvfp4 else .switch_mlx;
+                    if (is_nvfp4) {
+                        for (0..cfg.experts) |e| {
+                            for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |proj_name| {
+                                try c.nvfp4Matrix(try std.fmt.bufPrint(&buf, "{s}.mlp.experts.{d}.{s}", .{ stem, e, proj_name }));
+                            }
+                        }
+                    } else {
+                        const exp_elems = @as(u64, cfg.experts) * @as(u64, cfg.expert_width) * d;
+                        for ([_][]const u8{ "mlp.switch_mlp.gate_proj", "mlp.switch_mlp.up_proj", "mlp.switch_mlp.down_proj" }) |s|
+                            try c.proj(stem, s, &c.bf16_split_elems, exp_elems);
+                    }
+                }
             }
             if (kind == .linear_attention) {
-                for ([_][]const u8{ "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_b", "linear_attn.in_proj_a", "linear_attn.out_proj" }) |suffix| try c.proj(stem, suffix);
-                for ([_][]const u8{ "linear_attn.A_log", "linear_attn.dt_bias", "linear_attn.conv1d.weight", "linear_attn.norm.weight" }) |suffix| try c.part(stem, suffix);
+                const keys: u64 = try cfg.keyWidth();
+                const values: u64 = try cfg.valueWidth();
+                try c.proj(stem, "linear_attn.in_proj_qkv", &c.bf16_split_elems, (2 * keys + values) * d);
+                try c.proj(stem, "linear_attn.in_proj_z", &c.bf16_split_elems, values * d);
+                try c.proj(stem, "linear_attn.in_proj_b", &c.bf16_split_elems, @as(u64, cfg.value_heads) * d);
+                try c.proj(stem, "linear_attn.in_proj_a", &c.bf16_split_elems, @as(u64, cfg.value_heads) * d);
+                try c.proj(stem, "linear_attn.out_proj", &c.bf16_split_elems, d * values);
+                for ([_][]const u8{ "linear_attn.A_log", "linear_attn.dt_bias", "linear_attn.conv1d.weight", "linear_attn.norm.weight" }) |s|
+                    try c.part(stem, s);
             } else {
-                for ([_][]const u8{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "self_attn.indexer.index_qk_proj" }) |suffix| try c.proj(stem, suffix);
-                for ([_][]const u8{ "self_attn.q_norm.weight", "self_attn.k_norm.weight", "self_attn.indexer.q_layernorm.weight", "self_attn.indexer.k_layernorm.weight" }) |suffix| try c.part(stem, suffix);
+                const hd: u64 = cfg.head_dim;
+                const q_elems = 2 * @as(u64, cfg.heads) * hd * d;
+                const kv_elems = @as(u64, cfg.kv_heads) * hd * d;
+                const idx_elems = @as(u64, cfg.index_heads + cfg.index_kv_heads) * @as(u64, cfg.index_dim) * d;
+                try c.proj(stem, "self_attn.q_proj", &c.bf16_split_elems, q_elems);
+                try c.proj(stem, "self_attn.k_proj", &c.bf16_kv_elems, kv_elems);
+                try c.proj(stem, "self_attn.v_proj", &c.bf16_kv_elems, kv_elems);
+                try c.proj(stem, "self_attn.o_proj", &c.bf16_split_elems, d * @as(u64, cfg.heads) * hd);
+                try c.proj(stem, "self_attn.indexer.index_qk_proj", &c.bf16_replicated_elems, idx_elems);
+                for ([_][]const u8{ "self_attn.q_norm.weight", "self_attn.k_norm.weight", "self_attn.indexer.q_layernorm.weight", "self_attn.indexer.k_layernorm.weight" }) |s|
+                    try c.part(stem, s);
             }
         }
 
-        /// An n-gram table shard: a lookup reads a row of `row` values a group at a time, so its group divides the row.
-        fn table(c: *C, stem: []const u8, row: usize) !void {
-            try c.matrix(stem);
-            if (Runtime == void) return;
+        /// An n-gram table shard: returns true for FP8, false for MLX affine or uniform raw BF16 when allowed.
+        fn table(c: *C, stem: []const u8, row: usize, shared_fp8_scale: bool, raw_bf16: bool) !bool {
+            if (raw_bf16) {
+                var buf: [256]u8 = undefined;
+                for ([_][]const u8{ "scales", "biases", "weight_scale", "weight_scale_inv" }) |s|
+                    if (c.map.get(try std.fmt.bufPrint(&buf, "{s}.{s}", .{ stem, s })) != null) return error.IncompleteFlashAffine;
+                try c.part(stem, "weight");
+                return false;
+            }
+            if (c.policy.allow_fp8_ple) {
+                var buf: [256]u8 = undefined;
+                const has_sc = c.map.get(try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{stem})) != null;
+                const has_si = c.map.get(try std.fmt.bufPrint(&buf, "{s}.weight_scale_inv", .{stem})) != null;
+                const has_mlx = c.map.get(try std.fmt.bufPrint(&buf, "{s}.scales", .{stem})) != null or
+                    c.map.get(try std.fmt.bufPrint(&buf, "{s}.biases", .{stem})) != null;
+                if (has_sc and has_si) return error.IncompleteFlashAffine;
+                if (has_sc or has_si or shared_fp8_scale) {
+                    if (has_mlx) return error.IncompleteFlashAffine;
+                    try c.part(stem, "weight");
+                    if (has_sc) try c.part(stem, "weight_scale");
+                    if (has_si) try c.part(stem, "weight_scale_inv");
+                    return true;
+                }
+            }
+            _ = try c.matrix(stem);
+            if (Runtime == void and !c.policy.require_quantized_ple) return false;
             var buf: [256]u8 = undefined;
             if (c.map.get(try std.fmt.bufPrint(&buf, "{s}.scales", .{stem})) == null) return error.IncompleteFlashAffine;
-            const w = c.runtime orelse return;
+            if (Runtime == void) return false;
+            const w = c.runtime orelse return false;
             const declared = try w.of(stem);
-            const width = declared orelse return;
-            if (row % width.group == 0) return;
+            const width = declared orelse return false;
+            if (row % width.group == 0) return false;
             if (c.refusal) |r| r.set(stem, declared);
             return error.UnsupportedFlashAffineKernel;
         }
 
-        fn ple(c: *C, stem: []const u8, shards: usize, spelling: []const u8, row: usize) !void {
-            for ([_][]const u8{ "conv1d.weight", "norm_conv.weight", "norm_key.weight", "norm_query.weight" }) |suffix| try c.part(stem, suffix);
+        fn ple(c: *C, cfg: *const Config, stem: []const u8, shards: usize, spelling: []const u8, row: usize) !bool {
+            const wide: u64 = try cfg.wide();
+            for ([_][]const u8{ "conv1d.weight", "norm_conv.weight", "norm_key.weight", "norm_query.weight" }) |s| try c.part(stem, s);
             const consts = [_][]const u8{ "ple_embedding.layer_multipliers", "ple_embedding.ngram_heads_offsets", "ple_embedding.ngram_heads_vocab_sizes" };
             var present: usize = 0;
             for (consts) |suffix| {
                 var cbuf: [256]u8 = undefined;
                 if (c.map.get(try std.fmt.bufPrint(&cbuf, "{s}.{s}", .{ stem, suffix })) != null) present += 1;
             }
-            if (present != consts.len and (!c.top_level or present != 0)) return error.MissingFlashTensor;
+            if (present != consts.len and (c.legacy or present != 0)) return error.MissingFlashTensor;
             c.names += present;
-            try c.proj(stem, "key_proj");
-            try c.proj(stem, "value_proj");
+            try c.proj(stem, "key_proj", &c.bf16_replicated_elems, wide * @as(u64, cfg.ple_dim));
+            try c.proj(stem, "value_proj", &c.bf16_replicated_elems, @as(u64, cfg.hidden) * @as(u64, cfg.ple_dim));
+            var sbuf: [256]u8 = undefined;
+            const shared_name = try std.fmt.bufPrint(&sbuf, "{s}.ple_embedding.ngram_embedding.weight_scale", .{stem});
+            const shared_fp8 = c.policy.allow_fp8_ple and c.map.get(shared_name) != null;
+            if (shared_fp8) try c.take(shared_name);
+            var raw_bf16 = false;
+            if (c.policy.allow_bf16_ple and !shared_fp8 and shards > 0) {
+                var n0: [256]u8 = undefined;
+                const s0 = try std.fmt.bufPrint(&n0, "{s}.ple_embedding.ngram_embedding.{s}0", .{ stem, spelling });
+                var b0: [256]u8 = undefined;
+                const has_meta = c.map.get(try std.fmt.bufPrint(&b0, "{s}.scales", .{s0})) != null or
+                    c.map.get(try std.fmt.bufPrint(&b0, "{s}.biases", .{s0})) != null or
+                    c.map.get(try std.fmt.bufPrint(&b0, "{s}.weight_scale", .{s0})) != null or
+                    c.map.get(try std.fmt.bufPrint(&b0, "{s}.weight_scale_inv", .{s0})) != null;
+                raw_bf16 = !has_meta;
+            }
             var buf: [256]u8 = undefined;
             var name: [256]u8 = undefined;
-            for (0..shards) |i| try c.table(try std.fmt.bufPrint(&name, "{s}.{s}", .{ stem, try std.fmt.bufPrint(&buf, "ple_embedding.ngram_embedding.{s}{d}", .{ spelling, i }) }), row);
+            for (0..shards) |i| {
+                const sub = try std.fmt.bufPrint(&buf, "ple_embedding.ngram_embedding.{s}{d}", .{ spelling, i });
+                const is_fp8 = try c.table(try std.fmt.bufPrint(&name, "{s}.{s}", .{ stem, sub }), row, shared_fp8, raw_bf16);
+                if (!raw_bf16) {
+                    if (c.fp8_ple) |want| {
+                        if (is_fp8 != want) return error.IncompleteFlashAffine;
+                    } else c.fp8_ple = is_fp8;
+                }
+            }
+            return raw_bf16;
         }
     };
 }
@@ -154,13 +291,45 @@ fn Check(comptime Runtime: type) type {
 /// How a checkpoint partitions a PLE layer's n-gram embedding tables.
 pub const NgramLayout = enum { sharded, per_head };
 
-/// Where the index keeps the text model: `language_model.` (multimodal), or top-level `""`.
-pub fn textRoot(map: std.json.ObjectMap) error{MissingFlashTensor}![]const u8 {
+/// Where the index keeps the text model and output head: multimodal, HF nested, or top-level.
+pub const Roots = struct {
+    model: []const u8,
+    head: []const u8,
+    legacy: bool,
+    top_level: bool,
+};
+
+/// Resolves the checkpoint's text model prefix and `lm_head` stem from `embed_tokens.weight`.
+pub fn textRoots(map: std.json.ObjectMap) error{MissingFlashTensor}!Roots {
     const prefixed = map.get("language_model.model.embed_tokens.weight") != null;
+    const hf_nested = map.get("model.language_model.embed_tokens.weight") != null;
     const bare = map.get("model.embed_tokens.weight") != null;
-    if (prefixed and !bare) return "language_model.";
-    if (bare and !prefixed) return "";
-    return error.MissingFlashTensor;
+    if (@as(u8, @intFromBool(prefixed)) + @intFromBool(hf_nested) + @intFromBool(bare) != 1)
+        return error.MissingFlashTensor;
+    if (prefixed) return .{ .model = "language_model.model.", .head = "language_model.lm_head", .legacy = true, .top_level = false };
+    if (hf_nested) return .{ .model = "model.language_model.", .head = "lm_head", .legacy = false, .top_level = false };
+    return .{ .model = "model.", .head = "lm_head", .legacy = false, .top_level = true };
+}
+
+/// Where the index keeps the text model: `language_model.` (multimodal), `model.language_model.` (HF), or `""`.
+pub fn textRoot(map: std.json.ObjectMap) error{MissingFlashTensor}![]const u8 {
+    const r = try textRoots(map);
+    if (r.legacy) return "language_model.";
+    return if (r.top_level) "" else "model.language_model.";
+}
+
+/// Whether the index holds an MTP head with HIP-supported routed experts (skips unsupported 3D BF16 MTP).
+pub fn mtpHipSupported(map: std.json.ObjectMap, quant_format: @import("config.zig").QuantFormat) bool {
+    if (!hasMtp(map)) return false;
+    const root = mtpRoot(map);
+    var buf: [160]u8 = undefined;
+    const bf16_3d = std.fmt.bufPrint(&buf, "{s}.layers.0.mlp.experts.gate_up_proj", .{root}) catch return true;
+    if (map.get(bf16_3d) == null) return true;
+    const supported = switch (quant_format) {
+        .mlx => std.fmt.bufPrint(&buf, "{s}.layers.0.mlp.switch_mlp.gate_proj.weight", .{root}) catch return false,
+        .modelopt_nvfp4 => std.fmt.bufPrint(&buf, "{s}.layers.0.mlp.experts.0.gate_proj.weight", .{root}) catch return false,
+    };
+    return map.get(supported) != null;
 }
 
 /// Where the index keeps the MTP head: `language_model.mtp` (mlx-lm), else oMLX's top-level `mtp`.
@@ -185,7 +354,8 @@ pub fn ngramSpelling(map: std.json.ObjectMap) []const u8 {
     return "shards.";
 }
 
-fn detectNgramLayout(map: std.json.ObjectMap, ple_stem: []const u8, spelling: []const u8, config: *const Config) !NgramLayout {
+/// Detects whether `ple_stem` holds `config.ngram_shards` equal shards or `ngramHeadCount()` per-head tables.
+fn detectNgramLayout(map: std.json.ObjectMap, ple_stem: []const u8, spelling: []const u8, config: *const Config, allow_fp8: bool) !NgramLayout {
     const heads = try config.ngramHeadCount();
     var pbuf: [256]u8 = undefined;
     const prefix = try std.fmt.bufPrint(&pbuf, "{s}.ple_embedding.ngram_embedding.", .{ple_stem});
@@ -202,7 +372,8 @@ fn detectNgramLayout(map: std.json.ObjectMap, ple_stem: []const u8, spelling: []
         if (dot == 0 or (dot > 1 and after[0] == '0')) return error.MissingFlashTensor;
         const idx = std.fmt.parseUnsigned(usize, after[0..dot], 10) catch return error.MissingFlashTensor;
         const part = after[dot + 1 ..];
-        if (!std.mem.eql(u8, part, "weight") and !std.mem.eql(u8, part, "scales") and !std.mem.eql(u8, part, "biases")) continue;
+        const fp8_part = allow_fp8 and (std.mem.eql(u8, part, "weight_scale") or std.mem.eql(u8, part, "weight_scale_inv"));
+        if (!std.mem.eql(u8, part, "weight") and !std.mem.eql(u8, part, "scales") and !std.mem.eql(u8, part, "biases") and !fp8_part) continue;
         if (spelling.len == 0) {
             if (idx >= heads) {
                 if (idx >= config.ngram_shards) return error.MissingFlashTensor;
@@ -217,16 +388,16 @@ fn detectNgramLayout(map: std.json.ObjectMap, ple_stem: []const u8, spelling: []
 
 /// Detects the checkpoint's n-gram table layout across its PLE layers (`sharded` or `per_head`).
 pub fn ngramLayout(map: std.json.ObjectMap, config: *const Config) !NgramLayout {
-    return ngramLayoutWith(map, config, try textRoot(map), ngramSpelling(map));
+    return ngramLayoutWith(map, config, (try textRoots(map)).model, ngramSpelling(map), true);
 }
 
-fn ngramLayoutWith(map: std.json.ObjectMap, config: *const Config, text_root: []const u8, spelling: []const u8) !NgramLayout {
+fn ngramLayoutWith(map: std.json.ObjectMap, config: *const Config, model_prefix: []const u8, spelling: []const u8, allow_fp8: bool) !NgramLayout {
     var layout: ?NgramLayout = null;
     for (0..config.layers) |i| {
         if (!config.ple[i]) continue;
         var buf: [160]u8 = undefined;
-        const ple_stem = try std.fmt.bufPrint(&buf, "{s}model.layers.{d}.ple", .{ text_root, i });
-        const cur = try detectNgramLayout(map, ple_stem, spelling, config);
+        const ple_stem = try std.fmt.bufPrint(&buf, "{s}layers.{d}.ple", .{ model_prefix, i });
+        const cur = try detectNgramLayout(map, ple_stem, spelling, config, allow_fp8);
         if (layout) |want| {
             if (cur != want) return error.MissingFlashTensor;
         } else layout = cur;
@@ -239,23 +410,53 @@ pub fn ngramTableCount(config: *const Config, layout: NgramLayout) !usize {
     return if (layout == .per_head) try config.ngramHeadCount() else config.ngram_shards;
 }
 
-pub const Inventory = struct { tensor_names: usize, required_names: usize, shards: usize, headers_verified: bool = false, has_mtp: bool = false, ngram_layout: NgramLayout = .sharded, bare_text: bool = false };
+/// Number of n-gram table tensors stored for `s` and `layout`.
+pub fn ngramTableCountForShape(s: shape_mod.Shape, layout: NgramLayout) usize {
+    return if (layout == .per_head) s.ngramTotalHeads() else s.ngram_shards;
+}
+
+pub const Inventory = struct {
+    tensor_names: usize,
+    required_names: usize,
+    shards: usize,
+    headers_verified: bool = false,
+    has_mtp: bool = false,
+    ngram_layout: NgramLayout = .sharded,
+    bare_text: bool = false,
+    fp8_ple: bool = false,
+    bf16_ple: bool = false,
+    bf16_replicated_elems: u64 = 0,
+    bf16_split_elems: u64 = 0,
+    bf16_kv_elems: u64 = 0,
+    bf16_shared_elems: u64 = 0,
+    expert_layout: ExpertLayout = .switch_mlx,
+};
 
 pub fn admit(gpa: std.mem.Allocator, bytes: []const u8, config: *const Config) !Inventory {
-    return admitWith(void, gpa, bytes, config, null, null, null);
+    return admitWith(void, gpa, bytes, config, null, null, null, .{});
+}
+
+/// Admits a checkpoint index under HIP rules (HF nested prefix, FP8 PLE, quantized PLE, optional MTP).
+pub fn admitHip(gpa: std.mem.Allocator, bytes: []const u8, config: *const Config) !Inventory {
+    return admitWith(void, gpa, bytes, config, null, null, null, hip_policy);
+}
+
+/// Admits a split HIP TFQ v6 checkpoint index (experts in `moe_L*.tffp6`, optional raw BF16 PLE, MTP skipped).
+pub fn admitHipTfq6(gpa: std.mem.Allocator, bytes: []const u8, config: *const Config) !Inventory {
+    return admitWith(void, gpa, bytes, config, null, null, null, hip_tfq6_policy);
 }
 
 /// Each required matrix at its own module width, refused by name when no device kernel reads that width yet.
 pub fn admitRuntime(gpa: std.mem.Allocator, bytes: []const u8, config: *const Config, w: anytype, refusal: *Refusal) !Inventory {
-    return admitWith(@TypeOf(w.*), gpa, bytes, config, w, refusal, null);
+    return admitWith(@TypeOf(w.*), gpa, bytes, config, w, refusal, null, .{});
 }
 
 /// Runtime admission with optional TFQ3 routed-expert sidecar presence.
-pub fn admitRuntimeTfq3(gpa: std.mem.Allocator, bytes: []const u8, config: *const Config, w: anytype, refusal: *Refusal, tfq3: *const tfq3_files.Presence) !Inventory {
-    return admitWith(@TypeOf(w.*), gpa, bytes, config, w, refusal, tfq3);
+pub fn admitRuntimeTfq3(gpa: std.mem.Allocator, bytes: []const u8, config: *const Config, w: anytype, refusal: *Refusal, tfq3: ?*const tfq3_files.Presence) !Inventory {
+    return admitWith(@TypeOf(w.*), gpa, bytes, config, w, refusal, tfq3, .{});
 }
 
-fn admitWith(comptime Runtime: type, gpa: std.mem.Allocator, bytes: []const u8, config: *const Config, runtime: ?*const Runtime, refusal: ?*Refusal, tfq3: ?*const tfq3_files.Presence) !Inventory {
+fn admitWith(comptime Runtime: type, gpa: std.mem.Allocator, bytes: []const u8, config: *const Config, runtime: ?*const Runtime, refusal: ?*Refusal, tfq3: ?*const tfq3_files.Presence, policy: Policy) !Inventory {
     const p = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
     defer p.deinit();
     if (p.value != .object) return error.InvalidFlashIndex;
@@ -269,38 +470,65 @@ fn admitWith(comptime Runtime: type, gpa: std.mem.Allocator, bytes: []const u8, 
         if (file != .string or !shardName(file.string)) return error.UnsafeFlashShard;
         try files.put(gpa, file.string, {});
     }
-    const text_root = try textRoot(map.object);
+    const roots = try textRoots(map.object);
+    if (!policy.allow_hf_nested and !roots.legacy and !roots.top_level) return error.MissingFlashTensor;
     const spelling = ngramSpelling(map.object); // every shard is checked under this one, so an index mixing spellings is refused
-    const layout = try ngramLayoutWith(map.object, config, text_root, spelling);
-    var c = Check(Runtime){ .map = map.object, .runtime = runtime, .refusal = refusal, .top_level = text_root.len == 0 };
+    const layout = try ngramLayoutWith(map.object, config, roots.model, spelling, policy.allow_fp8_ple);
+    var c = Check(Runtime){ .map = map.object, .runtime = runtime, .refusal = refusal, .policy = policy, .legacy = roots.legacy, .quant_format = config.quant_format };
+    const d: u64 = config.hidden;
+    const vocab_elems = @as(u64, config.vocab) * d;
     var top: [128]u8 = undefined;
-    try c.matrix(try std.fmt.bufPrint(&top, "{s}model.embed_tokens", .{text_root}));
-    try c.matrix(try std.fmt.bufPrint(&top, "{s}lm_head", .{text_root}));
-    try c.hc(try std.fmt.bufPrint(&top, "{s}model.hyper_connection_mixer", .{text_root}), false);
+    if (try c.matrix(try std.fmt.bufPrint(&top, "{s}embed_tokens", .{roots.model})))
+        c.bf16_replicated_elems += vocab_elems;
+    if (try c.matrix(roots.head)) c.bf16_split_elems += vocab_elems;
+    try c.hc(config, try std.fmt.bufPrint(&top, "{s}hyper_connection_mixer", .{roots.model}), false);
     var stem: [128]u8 = undefined;
+    var bf16_ple = false;
     for (0..config.layers) |i| {
-        const layer = try std.fmt.bufPrint(&stem, "{s}model.layers.{d}", .{ text_root, i });
+        const layer = try std.fmt.bufPrint(&stem, "{s}layers.{d}", .{ roots.model, i });
         const has_tfq3 = if (tfq3) |t| (i < tfq3_files.max_layers and t.layers[i]) else false;
-        try c.layer(layer, try config.kind(i), has_tfq3);
+        try c.layer(config, layer, try config.kind(i), has_tfq3);
         if (config.ple[i]) {
             var buf: [160]u8 = undefined;
             const heads = try config.ngramHeadCount();
-            try c.ple(try std.fmt.bufPrint(&buf, "{s}.ple", .{layer}), try ngramTableCount(config, layout), spelling, config.ple_dim / heads);
+            const ple_stem = try std.fmt.bufPrint(&buf, "{s}.ple", .{layer});
+            bf16_ple = try c.ple(config, ple_stem, try ngramTableCount(config, layout), spelling, config.ple_dim / heads);
         }
     }
     const is_35b = if (shape_mod.matchConfig(config)) |s| s.id == .qwen4_35b else |_| false;
-    // A 35B checkpoint may ship text-only; once any MTP tensor is listed the whole head is required.
-    const check_mtp = config.mtp.layers > 0 and (!is_35b or hasMtp(map.object));
+    // A 35B or HIP checkpoint may ship text-only; once any MTP tensor is listed the whole head is required.
+    const check_mtp = !policy.tfq6_moe and config.mtp.layers > 0 and (if (policy.allow_optional_mtp) mtpHipSupported(map.object, config.quant_format) else (!is_35b or hasMtp(map.object)));
     if (check_mtp) {
         const root = mtpRoot(map.object);
-        for ([_][]const u8{ "fc_embedding", "fc_hidden" }) |suffix| try c.proj(root, suffix);
-        for ([_][]const u8{ "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight" }) |suffix| try c.part(root, suffix);
+        for ([_][]const u8{ "fc_embedding", "fc_hidden" }) |suffix| {
+            try c.proj(root, suffix, &c.bf16_replicated_elems, d * d);
+        }
+        for ([_][]const u8{ "pre_fc_norm_embedding.weight", "pre_fc_norm_hidden.weight" }) |suffix| {
+            try c.part(root, suffix);
+        }
         var mixer: [64]u8 = undefined;
-        try c.hc(try std.fmt.bufPrint(&mixer, "{s}.hyper_connection_mixer", .{root}), false);
+        try c.hc(config, try std.fmt.bufPrint(&mixer, "{s}.hyper_connection_mixer", .{root}), false);
         const mtp_tfq3 = if (tfq3) |t| t.mtp else false;
-        for (0..config.mtp.layers) |i| try c.layer(try std.fmt.bufPrint(&stem, "{s}.layers.{d}", .{ root, i }), config.mtp.kinds[i], i == 0 and mtp_tfq3);
+        for (0..config.mtp.layers) |i| {
+            const mtp_l = try std.fmt.bufPrint(&stem, "{s}.layers.{d}", .{ root, i });
+            try c.layer(config, mtp_l, config.mtp.kinds[i], i == 0 and mtp_tfq3);
+        }
     }
-    return .{ .tensor_names = map.object.count(), .required_names = c.names, .shards = files.count(), .has_mtp = check_mtp, .ngram_layout = layout, .bare_text = c.top_level };
+    return .{
+        .tensor_names = map.object.count(),
+        .required_names = c.names,
+        .shards = files.count(),
+        .has_mtp = check_mtp,
+        .ngram_layout = layout,
+        .bare_text = roots.top_level,
+        .fp8_ple = c.fp8_ple orelse false,
+        .bf16_ple = bf16_ple,
+        .bf16_replicated_elems = c.bf16_replicated_elems,
+        .bf16_split_elems = c.bf16_split_elems,
+        .bf16_kv_elems = c.bf16_kv_elems,
+        .bf16_shared_elems = c.bf16_shared_elems,
+        .expert_layout = c.expert_layout orelse .switch_mlx,
+    };
 }
 
 test "admission takes NVIDIA's tensors/ shard folder and keeps the escape refusal" {
@@ -342,42 +570,15 @@ test "a shard may sit in a folder inside the model folder; escapes keep their re
     }) |name| try std.testing.expect(!shardName(name));
 }
 
-test "top-level model.*/lm_head.* checkpoints with plain shards admit while strict language_model.* rules hold" {
-    const a = std.testing.allocator;
-    var c = try @import("config.zig").parse(a, @embedFile("fixtures/config.json"));
-    defer c.deinit();
-    const bytes = @embedFile("fixtures/index.json");
-    const prefixed = try admit(a, bytes, &c);
-    const bare_prefix = try std.mem.replaceOwned(u8, a, bytes, "\"language_model.", "\"");
-    defer a.free(bare_prefix);
-    const plain_ngram = try std.mem.replaceOwned(u8, a, bare_prefix, "ngram_embedding.shard_", "ngram_embedding.");
-    defer a.free(plain_ngram);
-    var bare = try admit(a, plain_ngram, &c);
-    try std.testing.expect(!prefixed.bare_text);
-    try std.testing.expect(bare.bare_text);
-    bare.bare_text = false;
-    try std.testing.expectEqual(prefixed, bare);
-    // language_model.* checkpoints still require block_inject_weight and all three PLE constants
-    const no_inject = try std.mem.replaceOwned(u8, a, bytes, "layers.0.attn_hyper_connection.block_inject_weight.", "layers.0.attn_hyper_connection.other.");
-    defer a.free(no_inject);
-    try std.testing.expectError(error.MissingFlashTensor, admit(a, no_inject, &c));
-    const partial_consts = try std.mem.replaceOwned(u8, a, bytes, "ple_embedding.layer_multipliers", "ple_embedding.other");
-    defer a.free(partial_consts);
-    try std.testing.expectError(error.MissingFlashTensor, admit(a, partial_consts, &c));
-    // weight_scale beside sharded tables stays sharded and admitted
-    const scaled = try std.mem.replaceOwned(u8, a, bytes, "\"weight_map\":{", "\"weight_map\":{\"language_model.model.layers.1.ple.ple_embedding.ngram_embedding.weight_scale\":\"model-00001-of-00030.safetensors\",");
-    defer a.free(scaled);
-    const scaled_inv = try admit(a, scaled, &c);
-    try std.testing.expectEqual(NgramLayout.sharded, scaled_inv.ngram_layout);
-    // mixing prefixes or shard spellings is refused
-    const mixed_head = try std.mem.replaceOwned(u8, a, plain_ngram, "\"lm_head.", "\"language_model.lm_head.");
-    defer a.free(mixed_head);
-    try std.testing.expectError(error.MissingFlashTensor, admit(a, mixed_head, &c));
-    const mixed_shard = try std.mem.replaceOwned(u8, a, plain_ngram, "ngram_embedding.0.", "ngram_embedding.shard_0.");
-    defer a.free(mixed_shard);
-    try std.testing.expectError(error.MissingFlashTensor, admit(a, mixed_shard, &c));
-    // dual prefixes in one index are refused as ambiguous
-    const dual = try std.mem.replaceOwned(u8, a, bytes, "\"weight_map\":{", "\"weight_map\":{\"model.embed_tokens.weight\":\"model-00001-of-00030.safetensors\",");
-    defer a.free(dual);
-    try std.testing.expectError(error.MissingFlashTensor, admit(a, dual, &c));
+/// Returns the MTP tensor root when config declares MTP layers and the index holds HIP-supported MTP tensors.
+pub fn optionalMtpRoot(map: std.json.ObjectMap, layers: usize, quant_format: @import("config.zig").QuantFormat) ?[]const u8 {
+    if (layers == 0) return null;
+    if (mtpHipSupported(map, quant_format)) return mtpRoot(map);
+    std.log.warn("Flash Next HIP: config declares MTP layers, but index has no HIP-supported MTP tensors; serving without MTP drafting", .{});
+    return null;
+}
+
+test {
+    _ = @import("index_tfq6_test.zig");
+    _ = @import("index_nvfp4_test.zig");
 }

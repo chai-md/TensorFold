@@ -65,12 +65,17 @@ pub const Model = struct {
 
     /// One rank of a `ranks`-way tensor-parallel run: the same checkpoint, sliced in the engine.
     pub fn loadShard(a: std.mem.Allocator, io: std.Io, dir: []const u8, rows: u32, rank: u32, ranks: u32, mode: cfg.Mode, share_fits: ?*const fn (u64) bool) !*Model {
-        return loadShared(a, io, dir, rows, rank, ranks, mode, share_fits, false, .{});
+        return loadShared(a, io, dir, rows, rank, ranks, mode, share_fits, false, .{}, null);
     }
 
     /// One rank of a pair, its share decided after everything else is accounted for (the serving order).
     pub fn loadShardDeferred(a: std.mem.Allocator, io: std.Io, dir: []const u8, rows: u32, rank: u32, ranks: u32, mode: cfg.Mode) !*Model {
-        return loadShared(a, io, dir, rows, rank, ranks, mode, null, true, .{});
+        return loadShared(a, io, dir, rows, rank, ranks, mode, null, true, .{}, null);
+    }
+
+    /// A pipeline stage's model (RFC #2005): only layers [first, end) leave the files; the share is never decided.
+    pub fn loadStage(a: std.mem.Allocator, io: std.Io, dir: []const u8, rows: u32, first: usize, end: usize) !*Model {
+        return loadShared(a, io, dir, rows, 0, 1, .full, null, true, .{}, .{ first, end });
     }
 
     fn loadWith(
@@ -82,7 +87,7 @@ pub const Model = struct {
         later: bool,
         opts: cfg.ParseOptions,
     ) !*Model {
-        return loadShared(a, io, dir, rows, 0, 1, .full, share_fits, later, opts);
+        return loadShared(a, io, dir, rows, 0, 1, .full, share_fits, later, opts, null);
     }
 
     fn loadShared(
@@ -96,6 +101,7 @@ pub const Model = struct {
         share_fits: ?*const fn (u64) bool,
         later: bool,
         opts: cfg.ParseOptions,
+        owned_layers: ?[2]usize,
     ) !*Model {
         if ((platform.environment.Process{}).get("TF_PROMPT_ROWS")) |raw| {
             const n = std.fmt.parseInt(u32, raw, 10) catch 0;
@@ -176,13 +182,18 @@ pub const Model = struct {
             if (shard.local.looped) {
                 const repacked: *const fn ([]const u8, usize) bool = if (ws.head.kind == .affine) @import("loop_affine.zig").repackedAffine else @import("loop.zig").repackedSenseNova;
                 try m.checkpoint.addFileSplitPrefixes(m.device, file, "", &sn_prefixes, repacked);
+            } else if (shard.local.exl3) {
+                if (comptime @hasDecl(core, "exl3_projection")) {
+                    const exl3 = @import("exl3.zig");
+                    try m.checkpoint.addFileSplitPrefixes(m.device, file, "", &exl3.prefixes, exl3.deferred);
+                } else return error.UnqualifiedQwenFormat;
             } else {
                 try m.checkpoint.addFileSplit(m.device, file, "", "language_model.", wts.repacked);
             }
         }
         headers.end();
         const packing = timing.span(.read_pack);
-        m.weights = if (ex) |reader| try @import("exlr8_weights.zig").load(a, m.device, reader) else try wts.load(a, m.device, &m.checkpoint, &m.shard, &ws);
+        m.weights = if (ex) |reader| try @import("exlr8_weights.zig").load(a, m.device, reader) else try wts.load(a, m.device, &m.checkpoint, &m.shard, &ws, owned_layers);
         errdefer m.weights.deinit();
         const quiet = try platform.environment.read(u32, "TF_Q27_IDLE_RELEASE", 0);
         if (quiet != 0) {
@@ -193,8 +204,9 @@ pub const Model = struct {
         errdefer if (m.idle_release) |owner| owner.deinit();
         packing.end();
         const pipelines = timing.span(.weight_pipelines);
-        m.kernels = .{ .allocator = a, .device = m.device, .raw_tiles = !m.device.tensorUnits(), .long_prompt = quant.longPrompt(std.mem.span(m.device.name()), m.device.tensorUnits()), .sn = if (shard.local.looped) core.sensenova_loop.linear_gpu.LinearGpu.init(a, m.device) else null, .sn_xs128_mode = shard.local.looped and ws.head.kind == .awq };
+        m.kernels = .{ .allocator = a, .device = m.device, .raw_tiles = !m.device.tensorUnits(), .stack_rows = try platform.environment.read(bool, "TF_Q27_STACK_ROWS", false), .long_prompt = quant.longPrompt(std.mem.span(m.device.name()), m.device.tensorUnits()), .sn = if (shard.local.looped) core.sensenova_loop.linear_gpu.LinearGpu.init(a, m.device) else null, .sn_xs128_mode = shard.local.looped and ws.head.kind == .awq, .exl3 = if (comptime @hasDecl(core, "exl3_projection")) (if (shard.local.exl3) try @import("exl3.zig").Gpu.init(m.device) else null) else null };
         errdefer m.kernels.deinit();
+        if (comptime @hasDecl(core, "exl3_projection")) if (m.kernels.exl3) |*ex3| try ex3.repackWeights(a, m.device, &m.weights);
         if (ex) |r| {
             m.kernels.exlr8 = try @import("exlr8_gpu.zig").Runtime.init(a, m.device);
             if (r.plan.dims.text_only) m.kernels.exlr8.?.rows = try @import("exlr8_rows.zig").Runtime.init(m.device);
@@ -243,8 +255,8 @@ pub const Model = struct {
         defer m.checkpoint.closeFiles();
         const c = m.config;
         const columns = try ane_policy.columns((platform.environment.Process{}).get("TF_ANE_COLUMNS"));
-        // The share is a whole MLP's columns: a rank holds half of them, so tensor parallel keeps prompts on the GPU.
-        const share = m.shard.ranks == 1 and ane_policy.requestedOnChip(columns, m.device.tensorUnits()) and !c.moe() and mtl.ane.available() and m.weights.uniformMlp();
+        // The share is every layer's whole MLP: tensor parallel ranks and stages hold less and run prompts on the GPU.
+        const share = m.shard.ranks == 1 and m.weights.stage == null and ane_policy.requestedOnChip(columns, m.device.tensorUnits()) and !c.moe() and mtl.ane.available() and m.weights.uniformMlp();
         if (m.shard.ranks != 1) std.log.info("qwen27: tensor parallel rank {d}/{d} runs prompts on the GPU alone", .{ m.shard.rank, m.shard.ranks });
         // the share and its overhead bound are qualified on the dense 27B's MLP alone: routed prompts stay on the GPU
         if (columns > 0 and c.moe()) std.log.info("qwen27: the Neural Engine share is not qualified for routed checkpoints; prompts run on the GPU alone", .{});

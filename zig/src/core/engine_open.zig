@@ -30,6 +30,8 @@ pub const Open = struct {
     model_type: []const u8,
     context: ?i64 = null,
     max_frames: ?u32 = null,
+    /// ZONOS3's audio decoders served (--decoders), comma-separated ids; null: every one the release holds.
+    decoders: ?[]const u8 = null,
     silence: speech_guard.Config = .{},
     /// Allocate an independent backbone state per speech lane; Metal Drama only.
     cfg_enabled: bool = false,
@@ -117,4 +119,8 @@ pub const Open = struct {
     myelin_no_cache: bool = false,
     /// --myelin-day0: Day-0 serves a model type no Metal engine claims, if its config and tensors pass day0_admit.zig.
     myelin_day0: bool = false,
+    /// --loop-cd-omega: the overlay's LoopCD-Hidden weight after its last pass (null: the sidecar's loop_cd_omega).
+    loop_cd_omega: ?f32 = null,
+    /// --loop-cd-ref: true "first" (m_0), false "prev" (m_{T-2}); null: the sidecar's loop_cd_ref.
+    loop_cd_ref_first: ?bool = null,
 };

@@ -15,7 +15,6 @@ const Stream = lanes.Stream;
 const Affine4 = cuda.qlinear.Affine4;
 const Pick = cuda.tree_round.Pick;
 const DeviceBuffer = cuda.DeviceBuffer;
-
 /// A block's rows (the pending token and 15 drafts), and the blocks one hold runs together.
 pub const block_rows = 16;
 const max_blocks = 8;
@@ -419,6 +418,7 @@ pub const Drafter = struct {
         var lens: [max_blocks]i32 = undefined;
         var table: [8 * max_blocks * 2]u64 = undefined;
         for (bs, 0..) |b, j| {
+            if (b.pending >= cfg.vocab) return error.InvalidGemmaToken; // embed reads the table at id unchecked
             for (0..width) |r| {
                 ids[j * width + r] = @intCast(if (r == 0) b.pending else c.mask);
                 pos[j * width + r] = @intCast(b.anchor + r);

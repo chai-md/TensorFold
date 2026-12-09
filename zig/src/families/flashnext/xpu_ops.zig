@@ -1,6 +1,7 @@
 //! Qwen3.8 Flash Next device sub-block kernels and batched multi-stream verifyMulti on Intel Xe2.
 const std = @import("std");
 const ld = @import("xpu_load.zig");
+const ctrl_fast = @import("xpu_ctrl_fast.zig");
 const st = @import("xpu_state.zig");
 const fwd = @import("xpu_forward.zig");
 
@@ -20,7 +21,6 @@ const max_attn_slices = ld.max_attn_slices;
 const ple_tail_n = ld.ple_tail_n;
 const max_tp = ld.max_tp;
 const max_verify_rows = ld.max_verify_rows;
-const attn_tile_rows = ld.attn_tile_rows;
 const Dev = ld.Dev;
 const Projection = ld.Projection;
 const HcW = ld.HcW;
@@ -36,6 +36,7 @@ pub fn linearBf16(d: *Dev, q: Projection, x: *anyopaque, y: *anyopaque, rows: us
     const k_i: i32 = @intCast(q.k);
     const n_i: i32 = @intCast(q.n);
     const r_i: i32 = @intCast(rows);
+    if (d.tfq) |kernels| return d.launch(kernels.dense, .{ .x = @intCast((q.n + 63) / 64), .y = @intCast(rows) }, .{ x, q.w.?, y, k_i, n_i, @as(u32, 0) });
     const groups = q.k / 32;
     const split4 = (groups >= 16) and ((groups & 3) == 0);
     const nb_total = (q.n + 15) / 16;
@@ -54,6 +55,7 @@ pub fn linearF32(d: *Dev, q: Projection, x: *anyopaque, y: *anyopaque, rows: usi
     const k_i: i32 = @intCast(q.k);
     const n_i: i32 = @intCast(q.n);
     const r_i: i32 = @intCast(rows);
+    if (d.tfq) |kernels| return d.launch(kernels.dense, .{ .x = @intCast((q.n + 63) / 64), .y = @intCast(rows) }, .{ x, q.w.?, y, k_i, n_i, @as(u32, 1) });
     const groups = q.k / 32;
     const split4 = (groups >= 16) and ((groups & 3) == 0);
     const nb_total = (q.n + 15) / 16;
@@ -84,7 +86,7 @@ fn linearPartials(d: *Dev, a: *const RankActs, q: ld.ColumnProjection, x: *anyop
     try linearF32(d, q.first, x, first, rows);
 }
 
-fn outputPartials(r: *Runner, rk: usize, q: ld.ColumnProjection, x: *anyopaque, out: *anyopaque, rows: usize) !void {
+pub fn outputPartials(r: *Runner, rk: usize, q: ld.ColumnProjection, x: *anyopaque, out: *anyopaque, rows: usize) !void {
     const second = if (q.second != null) r.comm.secondSendBuf(rk) else null;
     try linearPartials(&r.devs[rk], &r.acts[rk], q, x, out, second, rows);
 }
@@ -93,6 +95,10 @@ pub fn hcReadout(d: *Dev, a: *RankActs, hc: HcW, h_ptr: *anyopaque, br_ptr: *any
     try d.launch(d.k.hc_writeback_norm, .{ .x = 4, .y = @intCast(rows) }, .{ h_ptr, br_ptr, inj_in, hc.scale, a.norm, eps, has_br });
     const ndn_i: i32 = @intCast(hc.n_down);
     const r_i: i32 = @intCast(rows);
+    if (d.tfq) |kernels| {
+        try d.launch(kernels.hc_down, .{ .x = @intCast((hc.n_down + 63) / 64), .y = @intCast(rows) }, .{ a.norm, hc.down.w.?, a.act, a.inj, ndn_i });
+        return d.launch(kernels.hc_upmix, .{ .x = d.model.hidden / 64, .y = @intCast(rows) }, .{ a.act, a.norm, hc.up.w.?, a.mixed });
+    }
     if (rows <= 16) {
         try d.launch(d.k.hc_down_1, .{ .x = @intCast((hc.n_down + 15) / 16), .y = @intCast(rows) }, .{
             a.norm, hc.down.w.?, hc.down.s, hc.down.b, a.act, a.inj, ndn_i, hc.has_inj,
@@ -137,7 +143,8 @@ pub fn gdnRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq
         try d.launch(d.k.gdn_front, .{ .x = @intCast(rows), .y = @intCast(shp.nk + shp.nv) }, .{
             proj_dst, rs.conv[li], lw.cw.?, lw.a_log.?, lw.dt.?, a.gq, a.gk, a.gv, a.ggb, nk_i, nv_i,
         });
-        try d.launch(d.k.gdn_rows, .{ .x = 16, .y = @intCast(shp.nv) }, .{
+        const prefill_kernel = if (inplace and rows > 16) d.k.gdn_rows_prefill else null;
+        try d.launch(prefill_kernel orelse d.k.gdn_rows, .{ .x = if (prefill_kernel != null) 64 else 16, .y = @intCast(shp.nv) }, .{
             a.gq, a.gk, a.gv, a.ggb, rs.state[li], st_out, r_i, a.ys, nk_i, nv_i,
         });
         try d.launch(d.k.gdn_norm, .{ .x = @intCast(rows), .y = @intCast(shp.nv) }, .{
@@ -152,67 +159,23 @@ pub fn gdnRank(r: *Runner, rk: usize, lw: *const LayerW, li: usize, rs: *RankSeq
     try outputPartials(r, rk, lw.out, a.gout, out_f32, rows);
 }
 
-pub fn attnRank(r: *Runner, rk: usize, lw: *const LayerW, kc: *anyopaque, vc: *anyopaque, ikc: *anyopaque, pooled: *anyopaque, pos0: usize, rows: usize, out_f32: *anyopaque) !void {
-    const d = &r.devs[rk];
-    const a = &r.acts[rk];
-    const shp = r.shp;
-    const nq_i: i32 = @intCast(shp.nq);
-    const nkv_i: i32 = @intCast(shp.nkv);
-    const pw_i: i32 = @intCast(shp.attn_pw);
-    const pos0_i: i32 = @intCast(pos0);
-    const r_i: i32 = @intCast(rows);
-
-    try linearBf16(d, lw.proj, a.mixed, a.proj, rows);
-    try d.launch(d.k.attn_prep, .{ .x = @intCast(rows), .y = @intCast(shp.nq + shp.nkv + 5) }, .{
-        a.proj, pos0_i, lw.q_scale.?, lw.k_scale.?, lw.i_scale.?, r.weights[rk].inv_freq,
-        a.q,    kc,     vc,           a.iq,         ikc,          eps,
-        pw_i,   nq_i,   nkv_i,
-    });
-
-    const pool_groups = (pos0 + rows) / index_ratio - pos0 / index_ratio;
-    if (pool_groups > 0) {
-        try d.launch(d.k.qsa_pool, .{ .x = @intCast(pool_groups) }, .{
-            ikc, pooled, pos0_i, lw.ik_scale.?, r.weights[rk].inv_freq, eps, r_i,
-        });
+pub fn finishMoe(r: *Runner, rows: usize, dst: []const *anyopaque) !void {
+    const gpus = r.gpus[0..r.tp];
+    const lists = r.lists[0..r.tp];
+    if (r.shp.model.format != .tfq) {
+        return r.comm.allReduceF32(gpus, lists, null, dst, rows * r.shp.model.hidden);
     }
-
-    const nb_max: i32 = @intCast(@max((r.max_len + index_ratio - 1) / index_ratio, 64));
-    var r0: usize = 0;
-    while (r0 < rows) : (r0 += attn_tile_rows) {
-        const sub = @min(attn_tile_rows, rows - r0);
-        const sub_pos0 = pos0 + r0;
-        const sub_pos0_i: i32 = @intCast(sub_pos0);
-        const iq_s = off(a.iq, r0 * index_heads * index_dim * 2);
-        const q_s = off(a.q, r0 * shp.nq * head_dim * 2);
-        const ao_s = off(a.ao, r0 * shp.nq * head_dim * 2);
-        const proj_s = off(a.proj, r0 * shp.attn_pw * 2);
-        const ag_s = off(a.agated, r0 * shp.attn_odim * 2);
-
-        const complete_max = (sub_pos0 + sub) / index_ratio;
-        if (complete_max > ld.index_top) {
-            try d.launch(d.k.qsa_scores, .{ .x = @intCast((sub + 15) / 16), .y = @intCast((complete_max + 63) / 64) }, .{
-                iq_s, pooled, sub_pos0_i, a.qsa_sc, nb_max, @as(i32, @intCast(sub)),
-            });
-        }
-        try d.launch(d.k.qsa_select, .{ .x = @intCast(sub) }, .{
-            a.qsa_sc, sub_pos0_i, a.qsa_ids, a.qsa_nkr, a.qsa_spr, nb_max,
-        });
-
-        const max_nkeys = @min(sub_pos0 + sub, 2051);
-        const ns = @max((max_nkeys + 31) / 32, 1);
-        const ns_i: i32 = @intCast(ns);
-
-        try d.launch(d.k.attn_sparse, .{ .x = @intCast(ns), .y = @intCast(shp.nq), .z = @intCast(sub) }, .{
-            q_s, kc, vc, a.qsa_ids, a.qsa_nkr, a.qsa_spr, a.pm, a.pl, a.po, ns_i, nq_i, nkv_i,
-        });
-        try d.launch(d.k.attn_merge, .{ .x = @intCast(shp.nq), .y = @intCast(sub) }, .{
-            a.pm, a.pl, a.po, a.qsa_nkr, ao_s, ns_i, nq_i,
-        });
-        try d.launch(d.k.attn_gate, .{ .x = @intCast(sub), .y = @intCast(shp.nq) }, .{
-            ao_s, proj_s, ag_s, pw_i, nq_i,
-        });
+    // All ranks add the eight slots in routing order so partitioning preserves BF16 rounding.
+    var down: [max_tp]*anyopaque = @splat(r.acts[0].tfq.?.down);
+    for (r.acts[0..r.tp], 0..) |*a, rank| down[rank] = a.tfq.?.down;
+    try r.comm.peerBarrier(gpus, lists);
+    const groups: @import("ze").GroupCount = .{ .x = r.shp.model.hidden / 128, .y = @intCast(rows) };
+    for (r.devs[0..r.tp], r.acts[0..r.tp], dst) |*d, *a, out| {
+        try d.launch(d.tfq.?.sum, groups, .{ down[0], down[1], down[2], down[3], a.picks, a.wts, out, @as(u32, @intCast(r.shp.local_e)) });
+        try d.launch(d.tfq.?.shared, groups, .{ a.tfq.?.down, a.wts, out });
     }
-    try outputPartials(r, rk, lw.out, a.agated, out_f32, rows);
+    // Do not reuse a rank's down buffer for the next layer until all peers finish reading it.
+    try r.comm.peerBarrier(gpus, lists);
 }
 
 pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *anyopaque) !void {
@@ -224,13 +187,17 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
     const local_e: i32 = @intCast(shp.local_e);
     const sh_w_i: i32 = @intCast(shp.sh_w);
 
-    if (rows <= 16) {
+    if (d.tfq) |kernels| {
+        try d.launch(kernels.dense, .{ .x = (d.model.experts + 64) / 64, .y = @intCast(rows) }, .{ a.mixed, lw.router, a.router_l, d.model.hidden, d.model.experts + 1, @as(u32, 1) });
+    } else if (rows <= 16) {
         try d.launch(d.k.router_1, .{ .x = d.model.experts / 16 + 1, .y = @intCast(rows) }, .{ a.mixed, lw.router, a.router_l });
     } else {
         try d.launch(d.k.router_mm, .{ .x = d.model.experts / 64 + 1, .y = @intCast((rows + 31) / 32) }, .{ a.mixed, lw.router, a.router_l, r_i });
     }
-    try d.launch(d.k.route_topk, .{ .x = @intCast(rows) }, .{ a.router_l, a.picks, a.wts });
-    try d.launch(d.k.moe_compact, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
+    const ck = ctrl_fast.moeKernels(d, rows);
+    try d.launch(ck.route_topk, .{ .x = @intCast(rows) }, .{ a.router_l, a.picks, a.wts });
+    if (lw.tfq) |weights| return @import("xpu_tfq.zig").forward(d, weights, a.tfq.?, a.picks, a.mixed, @intCast(rows), first_e, local_e);
+    try d.launch(ck.moe_compact, .{ .x = 1 }, .{ a.picks, a.active, a.exp_grp, a.n_act, a.row_list, r_i, first_e, local_e });
 
     if (rows <= 16) {
         const max_p: u32 = @intCast(rows * @min(d.model.topk, shp.local_e));
@@ -269,7 +236,7 @@ pub fn moeRank(r: *Runner, rk: usize, lw: *const LayerW, rows: usize, out_f32: *
         });
         return;
     }
-    try d.launch(d.k.moe_combine, .{ .x = d.model.hidden / 256, .y = @intCast(rows) }, .{
+    try d.launch(ck.moe_combine, .{ .x = d.model.hidden / 256, .y = @intCast(rows) }, .{
         a.moe_down, a.sh_out, a.active, a.row_list, a.wts, out_f32, @as(i32, @intFromBool(shp.sh_w > 0)), r_i,
     });
 }
@@ -388,10 +355,10 @@ pub fn attnMultiRank(r: *Runner, rk: usize, lw: *const LayerW, ai: usize, seqs: 
                 iq_s, rs.pooled[ai], pos0_i, sc_s, nb_max, m_i,
             });
         }
-        try d.launch(d.k.qsa_select, .{ .x = @intCast(m) }, .{ sc_s, pos0_i, ids_s, nkr_s, spr_s, nb_max });
+        try ctrl_fast.qsaSelect(d, a.qsa_fast, sc_s, pos0, m, ids_s, nkr_s, spr_s, nb_max);
 
         const max_nkeys = @min(pos0 + m, 2051);
-        const ns = @max((max_nkeys + 31) / 32, 1);
+        const ns = if (d.tfq != null) 16 else @max((max_nkeys + 31) / 32, 1);
         const ns_i: i32 = @intCast(ns);
         const pm_s = off(a.pm, row0 * shp.nq * max_attn_slices * 4);
         const pl_s = off(a.pl, row0 * shp.nq * max_attn_slices * 4);
@@ -447,10 +414,10 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
             const a = &r.acts[rk];
             const lw = &r.weights[rk].layers[0];
             try hcReadout(d, a, lw.attn_hc, a.h, a.dummy, a.dummy, 0, total);
-            const out_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
+            const out_dst = if (r.shp.reducesAttention()) r.comm.currentSendBuf(rk) else a.branch;
             try r.gdnMultiRank(rk, lw, 0, seqs, wins, total, out_dst);
         }
-        try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], total * r.shp.model.hidden);
+        if (r.shp.reducesAttention()) try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], total * r.shp.model.hidden);
         for (0..r.tp) |rk| {
             const d = &r.devs[rk];
             const a = &r.acts[rk];
@@ -459,7 +426,7 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
             const moe_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
             try r.moeRank(rk, lw, total, moe_dst);
         }
-        try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], total * r.shp.model.hidden);
+        try r.finishMoe(total, br_dst[0..r.tp]);
         for (0..r.tp) |rk| {
             const d = &r.devs[rk];
             const a = &r.acts[rk];
@@ -511,14 +478,17 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
             const a = &r.acts[rk];
             const lw = &r.weights[rk].layers[l];
             try hcReadout(d, a, lw.attn_hc, a.h, a.branch, a.inj, pending_br, total);
-            const out_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
+            if (rk == 0) if (r.df) |df| if (df.tapSlotForNextLayer(l)) |tap_idx| {
+                try df.captureTap(d, a.h, a.mixed, df.taps, total, tap_idx, 0);
+            };
+            const out_dst = if (r.shp.reducesAttention()) r.comm.currentSendBuf(rk) else a.branch;
             if (lw.linear) {
                 try r.gdnMultiRank(rk, lw, ld.linearIndex(l), seqs, wins, total, out_dst);
             } else {
                 try r.attnMultiRank(rk, lw, ld.attnIndex(l), seqs, wins, total, out_dst);
             }
         }
-        try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], total * r.shp.model.hidden);
+        if (r.shp.reducesAttention()) try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], total * r.shp.model.hidden);
         for (0..r.tp) |rk| {
             const d = &r.devs[rk];
             const a = &r.acts[rk];
@@ -527,7 +497,7 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
             const moe_dst = if (r.tp > 1) r.comm.currentSendBuf(rk) else a.branch;
             try r.moeRank(rk, lw, total, moe_dst);
         }
-        try r.comm.allReduceF32(r.gpus[0..r.tp], r.lists[0..r.tp], null, br_dst[0..r.tp], total * r.shp.model.hidden);
+        try r.finishMoe(total, br_dst[0..r.tp]);
         pending_br = 1;
     }
 
@@ -541,6 +511,10 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
             const m = w.len;
             try d.copy(sq.ranks[rk].verify_streams, off(a.h, r_at * r.shp.model.wide() * 2), m * r.shp.model.wide() * 2);
             try d.copy(sq.ranks[rk].last_streams, off(a.h, (r_at + m - 1) * r.shp.model.wide() * 2), r.shp.model.wide() * 2);
+            if (rk == 0) if (r.df) |df| {
+                const tw = df.cfg.ntaps * df.cfg.hidden * 2;
+                try d.copy(sq.df.vtaps.?, off(df.taps, r_at * tw), m * tw);
+            };
             r_at += m;
         }
         try hcReadout(d, a, r.weights[rk].mixer, a.h, a.dummy, a.dummy, 0, total);
@@ -548,28 +522,7 @@ pub fn verifyMulti(r: *Runner, seqs: []*Seq, wins: []const []const u32) !void {
     }
     try r.syncAll();
 
-    if (r.tp > 1) {
-        const d0 = &r.devs[0];
-        const dst_base = r.acts[0].logits_bf16.?;
-        const vp = r.shp.vocab_per;
-        for (0..total) |row_i| {
-            for (0..r.tp) |src_rk| {
-                const dst = off(dst_base, (row_i * vocab + src_rk * vp) * 2);
-                const src = off(r.acts[src_rk].shard_logits, row_i * vp * 2);
-                try d0.copy(dst, src, vp * 2);
-            }
-        }
-    }
-    const d0 = &r.devs[0];
-    const a0 = &r.acts[0];
-    try d0.launch(d0.k.logits_part, .{ .x = 256, .y = @intCast(total) }, .{
-        a0.logits_bf16.?, @as(i32, vocab), a0.part_v.?, a0.part_i.?, a0.part_s.?,
-    });
-    try d0.launch(d0.k.logits_best, .{ .x = @intCast(total) }, .{
-        a0.part_v.?, a0.part_i.?, a0.part_s.?, a0.out_tok.?, a0.out_best.?,
-    });
-    try d0.copy(r.host_tok.ptr, a0.out_tok.?, total * 4);
-    try d0.sync();
+    try @import("xpu_forward_logits.zig").gatherAndArgmax(r, total);
     r.last_rows = @intCast(total);
     for (seqs) |sq| sq.win_open = true;
 }

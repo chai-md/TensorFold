@@ -31,6 +31,7 @@ pub fn requireMapped(d: limits.MetalLaunch) !void {
 }
 /// Only launches the loader can build on this device enter the limits compiler; declarations are checked first.
 pub fn supported(device: mtl.Device, d: limits.MetalLaunch) bool {
+    if (std.mem.startsWith(u8, d.name, "metal inkling2 units ")) return device.tensorUnits();
     if (std.mem.startsWith(u8, d.name, "metal inkling2 dspark_units ")) return device.tensorUnits();
     if (std.mem.eql(u8, d.name, "metal inkling2 vision ik2_gemm_bf16_nt_rows")) return !device.tensorUnits();
     // Experts.load builds the block plan only without tensor units; its M5 NAX fallback keeps the batched kernels.
@@ -45,12 +46,16 @@ pub fn supported(device: mtl.Device, d: limits.MetalLaunch) bool {
     if (std.mem.startsWith(u8, d.name, "q27 out sums ")) return device.tensorUnits();
     if (std.mem.startsWith(u8, d.name, "lfm2 masked prompt "))
         return @import("metal_support.zig").tensor(tf.lfm2_moe.source.optionalAvailable(device), d.name);
+    if (std.mem.startsWith(u8, d.name, "metal dory ")) return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
     if (std.mem.startsWith(u8, d.name, "hy4 units "))
         return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
     if (@import("metal_dsv41_limits.zig").tensorOnly(d.name))
         return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
+    if (std.mem.startsWith(u8, d.name, "dory nax "))
+        return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
     if (std.mem.startsWith(u8, d.name, "lane projection ") and std.mem.indexOf(u8, d.name, " reg ") != null)
         return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
+    if (std.mem.startsWith(u8, d.name, "qwen27 bytes ")) return @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
     return !std.mem.startsWith(u8, d.name, "qwen27 q8 ") or @import("metal_support.zig").tensor(device.tensorUnits(), d.name);
 }
 
@@ -79,9 +84,44 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
     var text: []const u8 = undefined;
     var head: []const u8 = "";
     var frags = false;
+    if (std.mem.startsWith(u8, d.name, "dory ")) {
+        if (std.mem.startsWith(u8, d.name, "dory exl3_m3_4sg ")) {
+            if (!assemble) return undefined;
+            const body = try tf.dory_metal.model.exl3M3Source(a, false);
+            return .{ .decl = d, .function = fun, .here = body, .pre_m5 = body };
+        }
+        if (std.mem.startsWith(u8, d.name, "dory exl3_m3_8sg ")) {
+            if (!assemble) return undefined;
+            const body = try tf.dory_metal.model.exl3M3Source(a, true);
+            return .{ .decl = d, .function = fun, .here = body, .pre_m5 = body };
+        }
+        if (std.mem.startsWith(u8, d.name, "dory fp8_m3 ")) {
+            if (!assemble) return undefined;
+            return .{ .decl = d, .function = fun, .here = sources.dory_fp8_pre_m5, .pre_m5 = sources.dory_fp8_pre_m5 };
+        }
+        if (std.mem.startsWith(u8, d.name, "dory prompt_m3 ")) {
+            if (!assemble) return undefined;
+            return .{ .decl = d, .function = fun, .here = sources.dory_prompt_attention_pre_m5, .pre_m5 = sources.dory_prompt_attention_pre_m5 };
+        }
+        if (std.mem.startsWith(u8, d.name, "dory glue ")) {
+            if (!assemble) return undefined;
+            const body = try tf.dory_metal.model.glueSource(a, 256);
+            return .{ .decl = d, .function = fun, .here = body, .pre_m5 = body };
+        }
+        if (std.mem.startsWith(u8, d.name, "dory nax exl3 ")) {
+            if (!assemble) return undefined;
+            const body = try tf.dory_metal.model.exl3NaxSource(a);
+            return .{ .decl = d, .function = fun, .here = body, .pre_m5 = "" };
+        }
+        return error.UnknownLaunch;
+    }
     if (std.mem.startsWith(u8, d.name, "qwen3 heads ")) {
         if (!assemble) return undefined;
         return .{ .decl = d, .function = fun, .here = sources.qwen3_heads, .pre_m5 = sources.qwen3_heads };
+    }
+    if (std.mem.startsWith(u8, d.name, "qwen35 ane ")) {
+        if (!assemble) return undefined;
+        return .{ .decl = d, .function = fun, .here = sources.qwen35.ane_share, .pre_m5 = sources.qwen35.ane_share };
     }
     if (std.mem.startsWith(u8, d.name, "qwen27 prompt ")) {
         if (!assemble) return undefined;
@@ -110,6 +150,10 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
             return std.mem.indexOf(u8, s, p) != null;
         }
     }.f;
+    if (std.mem.startsWith(u8, d.name, "metal glm ep ")) {
+        if (!assemble) return undefined;
+        return .{ .decl = d, .function = fun, .here = sources.glm_ep, .pre_m5 = sources.glm_ep };
+    }
     if (std.mem.eql(u8, d.name, "contract masked values tf_masked_control")) {
         if (!assemble) return undefined;
         const control_text = @import("masked_value_probe.zig").control_source;
@@ -246,9 +290,44 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
         return .{ .decl = d, .function = fun, .here = t.here, .pre_m5 = t.pre_m5 };
     }
     if (@import("metal_limits_inkling2_exl3.zig").tryResolve(Launch, d, fun, assemble)) |r| return r;
+    if (std.mem.startsWith(u8, d.name, "metal dory ")) {
+        if (std.mem.startsWith(u8, d.name, "metal dory exl3_nax ")) {
+            if (!assemble) return undefined;
+            const body = try std.fmt.allocPrint(a, "{s}\n{s}", .{ sources.nax, sources.dory_exl3_nax });
+            return .{ .decl = d, .function = fun, .here = body, .pre_m5 = "" };
+        }
+        if (std.mem.startsWith(u8, d.name, "metal dory fp8_head_nax ")) {
+            if (!assemble) return undefined;
+            const body = try std.fmt.allocPrint(a, "{s}\n{s}", .{ sources.nax, sources.dory_fp8_head_nax });
+            return .{ .decl = d, .function = fun, .here = body, .pre_m5 = "" };
+        }
+        if (std.mem.startsWith(u8, d.name, "metal dory prompt_nax ")) {
+            if (!assemble) return undefined;
+            const body = try tf.frags.source(device, a, sources.dory_attention_gqa_nax);
+            defer a.free(body);
+            const is_full = std.mem.indexOf(u8, fun, "_split") != null or std.mem.indexOf(u8, fun, "_merge") != null;
+            const full = try std.fmt.allocPrint(a, "#define DH 256\n#define NQ 16\n#define G 4\n#define KVH 4\n#define WINDOW {d}\n#define RING {d}\n#define SCALE 0.0625f\n{s}", .{
+                if (is_full) @as(usize, 0) else @as(usize, 4096),
+                if (is_full) @as(usize, 0) else @as(usize, 6144),
+                body,
+            });
+            return .{ .decl = d, .function = fun, .here = full, .pre_m5 = "" };
+        }
+        return error.UnknownLaunch;
+    }
     if (try @import("metal_family_limits.zig").launchOf(a, device, d, fun, assemble)) |l| return l;
     if (try @import("metal_flashnext_35b_limits.zig").launchOf(a, device, d, fun, assemble)) |l| return l;
     if (try @import("metal_flashnext_ane_limits.zig").launchOf(d, fun, assemble)) |l| return l;
+    if (std.mem.startsWith(u8, d.name, "qwen3-asr ")) {
+        if (!assemble) return undefined;
+        const t = @import("metal_qwen3_asr.zig").limitsText(d.name) orelse return error.UnknownLaunch;
+        return .{ .decl = d, .function = fun, .here = t, .pre_m5 = t };
+    }
+    if (std.mem.startsWith(u8, d.name, "zonos3 ")) {
+        if (!assemble) return undefined;
+        const t = try @import("metal_zonos3.zig").limitsText(a, d.name);
+        return .{ .decl = d, .function = fun, .here = t, .pre_m5 = t };
+    }
     if (std.mem.startsWith(u8, fun, "tf_ctl_")) {
         if (!assemble) return undefined;
         text = sources.core_contract_controls;
@@ -352,9 +431,13 @@ fn resolve(a: std.mem.Allocator, device: mtl.Device, d: limits.MetalLaunch, comp
     } else if (std.mem.startsWith(u8, d.name, "q27 out sums ")) {
         if (!assemble) return undefined;
         text = if (has(d.name, "tf_delta_gdn_post_sums")) sources.core_deltanet else try tf.qwen27.simd_attention.library(a, true, true);
+    } else if (std.mem.startsWith(u8, d.name, "qwen27 bytes ")) {
+        if (!assemble) return undefined;
+        const body = try tf.qwen27.quant_bytes.source(a, 5120, 17408, 8);
+        return .{ .decl = d, .function = fun, .here = body, .pre_m5 = "" };
     } else if (std.mem.startsWith(u8, d.name, "qwen27 ")) {
         if (!assemble) return undefined;
-        text = if (has(d.name, " copy ")) tf.qwen27.runtime_sources.copy else if (has(d.name, " norm steer ")) try @import("metal_q27_limits.zig").specialize(a, tf.qwen27.runtime_sources.norm_steer, "constexpr int K=5120;") else if (has(d.name, " moe rows ")) tf.qwen27.moe_gpu.rows_source else if (has(d.name, " moe ")) tf.qwen27.runtime_sources.moe else tf.qwen27.runtime_sources.glue;
+        text = if (std.mem.eql(u8, d.name, "qwen27 copy q27_stack")) tf.qwen27.quant_stack.stack_source else if (has(d.name, " copy ")) tf.qwen27.runtime_sources.copy else if (has(d.name, " norm steer ")) try @import("metal_q27_limits.zig").specialize(a, tf.qwen27.runtime_sources.norm_steer, "constexpr int K=5120;") else if (has(d.name, " moe rows ")) tf.qwen27.moe_gpu.rows_source else if (has(d.name, " moe ")) tf.qwen27.runtime_sources.moe else tf.qwen27.runtime_sources.glue;
     } else if (std.mem.startsWith(u8, d.name, "metal pair ")) {
         if (!assemble) return undefined;
         text = sources.core_pair_rows;
