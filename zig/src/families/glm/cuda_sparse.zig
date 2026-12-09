@@ -211,7 +211,8 @@ pub fn selectTokensProfile(set: glue.Set, ops: cuda.Module, stream: cuda.Stream,
     args.add(@as(c_int, @intCast(g.topk)));
     args.add(tokens);
     args.add(counts);
-    args.add(lt.pt);
+    // A paged E4M3 cache's lists are logical positions, not BF16 rows: the table is the kernel's to skip (pt 0).
+    args.add(if (lt.logical) 0 else lt.pt);
     args.add(@as(i64, @intCast(lt.page_rows)));
     args.add(@as(c_int, @intCast(g.pool)));
     try cuda_pdl.launch(assemble, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &args);

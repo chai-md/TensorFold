@@ -386,3 +386,43 @@ test "GLM EXL3: scratch covers the path each layer takes: the prompt kernels' wh
         try testing.expectEqual([3]usize{ 4, 4, 4 }, most[1..4].*);
     }
 }
+
+test "GLM EXL3: TF_GLM_EXL3_PROMPT_TAIL scratch places 256B-aligned flat picks ahead of 8-slot prompt scratch and leaves decode unchanged" {
+    const dims = 4096;
+    const width = 1024;
+    const four: x3.Experts = .{ .gt = 0, .ut = 0, .dt = 0, .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0, .k2 = 0, .uniform_gu = 8, .uniform_d = 8, .shx = true };
+    var unshared = four;
+    unshared.shx = false;
+    var any = four;
+    any.uniform_gu = 0;
+    any.uniform_d = 0;
+    const common = cuda.exl3_experts;
+    for ([_]usize{ 1, 8, 200, 1024, 4096, 8192 }) |rows| {
+        const pb = x3.promptPicksBytes(rows);
+        try testing.expect(pb >= rows * x3.top_k * 4);
+        try testing.expectEqual(@as(usize, 0), pb % 256);
+        const whole: usize = @min(rows, x3.prompt_rows);
+        for ([_]x3.Experts{ four, unshared }) |w| {
+            const l = x3.layer(w, cuda.grouped.max_experts, dims, width, 0);
+            const tail = x3.scratchForMode(rows, dims, width, true, w, true);
+            const base = x3.scratchForMode(rows, dims, width, true, w, false);
+            try testing.expectEqual(pb + try common.prompt.bytes(l, whole, x3.top_k), tail[0]);
+            try testing.expectEqual([3]usize{ 4, 4, 4 }, tail[1..4].*);
+            try testing.expect(tail[0] <= base[0]);
+            // Prompt scratch starts strictly past flat picks and stays within the allocated region for every 1..rows slice.
+            const sc = try common.prompt.scratch(0x1000_0000 + pb, l, whole, x3.top_k);
+            try testing.expect(sc.xg >= 0x1000_0000 + rows * x3.top_k * 4);
+            try testing.expectEqual(@as(u64, 0), sc.xg % 256);
+            try testing.expectEqual(@as(u64, 0), sc.xd % 256);
+            // Decode is untouched by prompt_tail.
+            try testing.expectEqual(x3.scratchForMode(rows, dims, width, false, w, false), x3.scratchForMode(rows, dims, width, false, w, true));
+        }
+        // Non-eligible EXL3 layer falls back to the grouped path regardless of prompt_tail.
+        try testing.expectEqual(x3.scratchForMode(rows, dims, width, true, any, false), x3.scratchForMode(rows, dims, width, true, any, true));
+    }
+    // GLM-5.3-Flash 4096-row shx=true: 104 MiB -> 96.125 MiB (-7.875 MiB saved in x3[0]).
+    const base_4k = x3.scratchForMode(4096, dims, width, true, four, false)[0];
+    const tail_4k = x3.scratchForMode(4096, dims, width, true, four, true)[0];
+    try testing.expectEqual(@as(usize, 104 * 1024 * 1024), base_4k);
+    try testing.expectEqual(@as(usize, 96 * 1024 * 1024 + 128 * 1024), tail_4k);
+}

@@ -31,6 +31,14 @@ pub fn shape(bytes: usize) Shape {
     return .{ .grid = grid, .klass = @intCast(std.math.log2_int(u32, grid)) };
 }
 
+pub const Shards = struct { count: usize, cap: usize };
+/// How a gather of `bytes` splits into consecutive 16-byte-aligned shards of at most `max_bytes`.
+pub fn shards(bytes: usize, max_bytes: usize) Shards {
+    const cap = max_bytes & ~@as(usize, 15);
+    if (bytes == 0 or bytes % 16 != 0 or cap == 0) return .{ .count = 0, .cap = 0 };
+    return .{ .count = std.math.divCeil(usize, bytes, cap) catch unreachable, .cap = @min(bytes, cap) };
+}
+
 /// Appends only the old gather's fourteen arguments, in their unchanged order and C widths.
 pub fn arguments(g: *const Gather, a: *launch.Args, send: u64, recv: u64, bytes: usize, s: Shape) void {
     const base = g.region_dev;
@@ -55,4 +63,23 @@ pub fn sumF32(g: *Gather, stream: abi.Stream, values: u64, bytes: usize) !void {
     arguments(g, &a, values, values, bytes, s);
     try launch.launch(g.sum_f32_fn.?, .{ .grid = .{ .x = s.grid }, .block = .{ .x = 512 } }, .{ .handle = stream, .d = g.d }, &a);
     g.gathers += 1;
+}
+
+/// Multi-shard all-gather: consecutive shards of at most `g.max_bytes`, each unpacked at rank * (bytes / 16).
+pub fn gatherStriped(g: *Gather, stream: abi.Stream, send: u64, recv: u64, bytes: usize) !void {
+    if (send % 16 != 0 or recv % 16 != 0) return error.Misaligned;
+    const plan = shards(bytes, g.max_bytes);
+    if (plan.count == 0 or g.strided_fn == null) return error.Misaligned;
+    const rank_stride: i64 = @intCast(bytes / 16);
+    var off: usize = 0;
+    while (off < bytes) {
+        const chunk = @min(plan.cap, bytes - off);
+        const s = shape(chunk);
+        var a: launch.Args = .{};
+        arguments(g, &a, send + off, recv + off, chunk, s);
+        a.add(rank_stride);
+        try launch.launch(g.strided_fn.?, .{ .grid = .{ .x = s.grid }, .block = .{ .x = 512 } }, .{ .handle = stream, .d = g.d }, &a);
+        g.gathers += 1;
+        off += chunk;
+    }
 }

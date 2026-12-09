@@ -138,7 +138,7 @@ test "GLM FP8 KV: real launchers preserve BF16 ABI and pass FP8 scale pointers f
     try t.expectEqual(@as(u64, 400), Launch.scales[0]);
 }
 
-test "GLM FP8 KV: an FP8 cache takes no page table, so its writes and reads refuse one before they launch" {
+test "GLM FP8 KV: an FP8 cache on pages writes through the table and reads its chunks' pages" {
     const glue = @import("cuda_glue.zig");
     const latent = @import("cuda_latent.zig");
     var d: cuda.Driver = undefined;
@@ -149,13 +149,15 @@ test "GLM FP8 KV: an FP8 cache takes no page table, so its writes and reads refu
     inline for (@typeInfo(glue.Kernels).@"struct".field_names) |name| @field(ks, name) = .{ .d = &d, .handle = @ptrFromInt(10) };
     const set: glue.Set = .{ .glue = &ks };
     const stream: cuda.Stream = .{ .d = &d, .handle = null };
-    const paged: latent.Table = .{ .pt = 900, .ps = 6_684_672, .page_rows = 6_528 };
+    const paged: latent.Table = .{ .pt = 900, .ps = 6_684_672, .page_rows = 6_528, .logical = true };
     const p: latent.Partials = .{ .po = 1000, .pm = 2000, .pl = 3000 };
     Launch.n = 0;
-    try t.expectError(error.Fp8OnPages, latent.latentWriteFormat(set, stream, 100, 512, 200, 400, paged, 300, 3, 512));
-    try t.expectError(error.Fp8OnPages, latent.attentionFormat(set, stream, 100, 200, 400, paged, 300, p, 500, 600, 3, 32, 512, 1, 0.125, 16));
-    try t.expectError(error.Fp8OnPages, latent.sparseAttentionFormat(set, stream, 100, 200, 400, paged, 500, 600, 2051, p, 700, 3, 32, 512, 0.125));
-    try t.expectEqual(@as(usize, 0), Launch.n);
+    // An E4M3 cache on pages launches the _paged kernels (codes and scales in each page), not a refusal.
+    try latent.latentWriteFormat(set, stream, 100, 512, 200, 400, paged, 300, 3, 512);
+    try latent.attentionFormat(set, stream, 100, 200, 400, paged, 300, p, 500, 600, 3, 32, 512, 1, 0.125, 16);
+    try latent.sparseAttentionFormat(set, stream, 100, 200, 400, paged, 500, 600, 2051, p, 700, 3, 32, 512, 0.125);
+    // the write, then chunks + merge for each attention call: 1 + 2 + 2
+    try t.expectEqual(@as(usize, 5), Launch.n);
 }
 
 const Ops = struct {
@@ -201,6 +203,7 @@ test "GLM FP8 KV: actual DSA dense and sparse passes retain the sequence-owned s
     var scratch = std.mem.zeroes(dsa.Scratch);
     scratch.tokens = 500;
     scratch.counts = 600;
+    scratch.partials = .{ .po = 0x1000, .pm = 0x2000, .pl = 0x3000 }; // the engine always supplies a region
     const cache: dsa.Caches = .{ .lc = 200, .ls = 400, .ik = 800, .ig = 900, .pk = 1000, .pk_rows = 2048 };
     for ([_]usize{ 2048, 1 }) |limit| {
         l.dense_limit = limit;
@@ -255,7 +258,10 @@ test "GLM KV host: a prompt MTP chunk's pooled keys take their own page stride, 
     for ([_]u64{ pks, 0 }) |own| { // TF_GLM_KV_HOST's MTP cache (the second), then pooled keys inside the pages
         const c: dsa.Caches = .{ .lc = 0x10000000 + ps / 2, .ik = 800, .ig = 900, .pk = 0x20000000 + pks / 2, .pk_rows = 16386, .pt = 700, .ps = ps, .pks = own };
         Launch.n = 0;
-        try dsa.blockLastRow(k, stream, l, c, std.mem.zeroes(dsa.Scratch), 112, 4096, 2048, 300, 4096, 1, 600); // rows on 16 bytes, as glue.router needs
+        // The engine always supplies a partials region; a zeroed Scratch would trip the overflow guard.
+        var last = std.mem.zeroes(dsa.Scratch);
+        last.partials = .{ .po = 0x1000, .pm = 0x2000, .pl = 0x3000 }; // the engine always supplies a region
+        try dsa.blockLastRow(k, stream, l, c, last, 112, 4096, 2048, 300, 4096, 1, 600); // rows on 16 bytes, as glue.router needs
         var seen: [3]usize = @splat(0);
         for (Launch.ids[0..Launch.n], Launch.strides[0..Launch.n]) |id, stride| if (id == 1 or id == 8 or id == 9) {
             seen[if (id == 1) 0 else id - 7] += 1;

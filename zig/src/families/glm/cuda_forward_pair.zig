@@ -4,6 +4,8 @@ const latent = @import("cuda_latent.zig");
 const fw = @import("cuda_forward.zig");
 const pieces = @import("cuda_forward_pieces.zig");
 const moe = @import("cuda_moe.zig");
+const exl3 = @import("cuda_exl3.zig");
+const cuda = @import("cuda");
 const experts = @import("cuda_experts.zig");
 const Forward = fw.Forward;
 const Pieces = fw.Pieces;
@@ -43,8 +45,19 @@ pub fn pairBody(a: *const Forward, b: *const Forward, ra: usize, rb: usize, fina
             .dense => false,
             .moe => |m| m.exl3 == null and m.tfq3 == null and m.tfq5 == null and m.routed.format == .nvfp4,
         };
+        const joint_exl3 = a.pair_experts and (a.m.exl3.prompt.exl3p_w128 or a.m.exl3.prompt.exl3p_v2) and ra + rb <= exl3.prompt_rows and switch (l.ffn) {
+            .dense => false,
+            .moe => |m| if (m.exl3) |w|
+                m.top_k == exl3.top_k and m.routed.dims % 256 == 0 and m.routed.width % 128 == 0 and
+                    cuda.exl3_experts.prompt.eligible(exl3.layer(w, m.count, m.routed.dims, m.routed.width, m.routed.limit))
+            else
+                false,
+        };
         if (joint) switch (l.ffn) {
             .moe => |m| try pairedMoe(a, b, m, j, ra, rb, cuts[0][0..n[0]], cuts[1][0..n[1]]),
+            .dense => unreachable,
+        } else if (joint_exl3) switch (l.ffn) {
+            .moe => |m| try pairedExl3Moe(a, b, m, j, ra, rb, cuts[0][0..n[0]], cuts[1][0..n[1]]),
             .dense => unreachable,
         } else for (two, rows, 0..) |f, R, i| {
             try awaitShared(f, f.pieces.?, n[i]);
@@ -85,6 +98,28 @@ fn pairedMoe(a: *const Forward, b: *const Forward, m: moe.Layer, j: usize, ra: u
     }
     try exchangeCombined(a, a.pieces.?, j, m, cuts_a);
     try exchangeCombined(b, b.pieces.?, j, m, cuts_b);
+}
+
+/// Both chunks' EXL3 routed experts on one tile=128 pass (exl3p_w128 at 256 threads / 2 CTA/SM, or exl3p_v2),
+/// reading every expert once across both chunks, followed by each chunk's shared+combine+exchange+glue pieces in order.
+fn pairedExl3Moe(a: *const Forward, b: *const Forward, m: moe.Layer, j: usize, ra: usize, rb: usize, cuts_a: []const [2]usize, cuts_b: []const [2]usize) !void {
+    const slots = m.top_k + 1;
+    const split = ra * slots;
+    const k = a.moeKernels();
+    const tail = moe.exl3PromptTail(k, m, true);
+    try awaitShared(a, a.pieces.?, cuts_a.len);
+    for (a.ranks) |ar| {
+        const d = ar.w.config.hidden;
+        try moe.prepare(k, a.stream, m, ar.b.moe, ar.b.normed, d, ra, ar.b.moe.pick, if (tail) ar.b.moe.x3.picks else null);
+    }
+    try awaitShared(b, b.pieces.?, cuts_b.len);
+    for (a.ranks, b.ranks) |ar, br| {
+        const d = ar.w.config.hidden;
+        try moe.prepare(k, a.stream, m, br.b.moe, br.b.normed, d, rb, ar.b.moe.pick + split * 4, if (tail) ar.b.moe.x3.picks + ra * m.top_k * 4 else null);
+        try exl3.runPromptPair(k.exl3, k.experts, a.stream, m.exl3.?, ar.b.moe.x3, ar.b.moe.plan, ar.b.normed, br.b.normed, d, ar.b.moe.pick, ra, rb, m.count, d, m.routed.width, m.routed.limit, ar.b.moe.ey, br.b.moe.ey, tail, 2 * ar.b.rows);
+    }
+    try exchangeGlue(a, a.pieces.?, j, .ffn, cuts_a);
+    try exchangeGlue(b, b.pieces.?, j, .ffn, cuts_b);
 }
 
 /// A prepared MoE site's combine, then the same exchange, glue and sharing as exchangeGlue.

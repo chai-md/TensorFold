@@ -288,24 +288,45 @@ pub fn picksBytes(rows: usize) usize {
     const cap: usize = @min(rows, chunk_rows);
     return std.mem.alignForward(usize, cap * top_k * 4, 256);
 }
+/// A prompt pass's flat picks ahead of the common prompt scratch, 256-aligned (TF_GLM_EXL3_PROMPT_TAIL=1).
+pub fn promptPicksBytes(rows: usize) usize {
+    return std.mem.alignForward(usize, rows * top_k * 4, 256);
+}
 /// A decode chunk must fit both the compact fallback and the nine-slot item layout.
 fn decodeBytes(l: common.Layer, n: usize) !usize {
     return @max(try common.scratchBytes(l, n, top_k), try common.fusedBytes(l, n, top_k + 1));
 }
 /// The scratch `run` takes: the prompt kernels' when `prefill` and they take the layer, else the grouped path's.
-pub fn scratchFor(rows: usize, dims: usize, width: usize, prefill: bool, w: Experts) [4]usize {
+/// With `prompt_tail` (TF_GLM_EXL3_PROMPT_TAIL=1), prompt-eligible layers hold flat [rows][top_k] picks ahead of
+/// `top_k`-slot prompt scratch (smaller xd, no shared slot, no picks/ey or picks/xg aliasing).
+pub fn scratchForMode(rows: usize, dims: usize, width: usize, prefill: bool, w: Experts, prompt_tail: bool) [4]usize {
     const l = layer(w, cuda.grouped.max_experts, dims, width, 0);
-    if (prefill and common.prompt.eligible(l)) return .{ common.prompt.bytes(l, @min(rows, prompt_rows), top_k + 1) catch unreachable, 4, 4, 4 };
+    if (prefill and common.prompt.eligible(l)) {
+        const whole: usize = @min(rows, prompt_rows);
+        const need = if (prompt_tail)
+            promptPicksBytes(rows) + (common.prompt.bytes(l, whole, top_k) catch unreachable)
+        else
+            common.prompt.bytes(l, whole, top_k + 1) catch unreachable;
+        return .{ need, 4, 4, 4 };
+    }
     const n: usize = @min(rows, chunk_rows);
     return .{ picksBytes(rows) + (decodeBytes(l, n) catch unreachable), 4, 4, 4 };
+}
+/// The scratch `run` takes: the prompt kernels' when `prefill` and they take the layer, else the grouped path's.
+pub fn scratchFor(rows: usize, dims: usize, width: usize, prefill: bool, w: Experts) [4]usize {
+    return scratchForMode(rows, dims, width, prefill, w, false);
 }
 /// `scratchFor` a 4-bit layer (every projection 8 half-bits), `shx` its shared rotation.
 pub fn scratchBytes(rows: usize, dims: usize, width: usize, prefill: bool, shx: bool) [4]usize {
     return scratchFor(rows, dims, width, prefill, .{ .gt = 0, .ut = 0, .dt = 0, .k2 = 0, .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0, .uniform_gu = 8, .uniform_d = 8, .shx = shx });
 }
 /// `most` raised to `w`'s scratch, entry by entry: buffers every layer's experts run in take the largest.
+pub fn mostScratchMode(most: *[4]usize, rows: usize, dims: usize, width: usize, prefill: bool, w: Experts, prompt_tail: bool) void {
+    for (most, scratchForMode(rows, dims, width, prefill, w, prompt_tail)) |*m, v| m.* = @max(m.*, v);
+}
+/// `most` raised to `w`'s scratch, entry by entry: buffers every layer's experts run in take the largest.
 pub fn mostScratch(most: *[4]usize, rows: usize, dims: usize, width: usize, prefill: bool, w: Experts) void {
-    for (most, scratchFor(rows, dims, width, prefill, w)) |*m, v| m.* = @max(m.*, v);
+    mostScratchMode(most, rows, dims, width, prefill, w, false);
 }
 /// `height` rows of `width` bytes, `spitch` apart at `src`, to `dpitch` apart at `dst`, in one call.
 fn copyRows(stream: cuda.Stream, dst: u64, dpitch: usize, src: u64, spitch: usize, width: usize, height: usize, what: []const u8) !void {
@@ -318,11 +339,22 @@ pub fn run(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w
     if (dims % 256 != 0 or width % 128 != 0) return error.UnreadableExl3;
     const l = layer(w, count, dims, width, limit);
     if (prompt and common.prompt.eligible(l)) {
-        const scratch = try common.prompt.scratch(sc.picks, l, @min(rows, prompt_rows), slots);
+        const use_compact = if (std.c.getenv("TF_GLM_PROMPT_COMPACT")) |raw| !std.mem.eql(u8, std.mem.span(raw), "0") else false;
         var at: usize = 0;
         while (at < rows) : (at += prompt_rows) {
             const n: usize = @min(prompt_rows, rows - at);
-            try k.prompt.run(k, ek.router, stream, l, x + at * x_stride * 2, x_stride, picks + at * slots * 4, n, scratch, plan_buf, ey + at * slots * dims * 4, count);
+            const y = ey + at * slots * dims * 4;
+            if (use_compact) {
+                // Compact the routed slots into the y block's front, as 1.3.5 did: the router and
+                // gate/up then see top_k pairs, not top_k + the shared slot. The down kernel
+                // writes back with the shared slot's yrow stride.
+                try copyRows(stream, y, top_k * 4, picks + at * slots * 4, slots * 4, top_k * 4, n, "EXL3 prompt compact picks");
+                const scratch = try common.prompt.scratch(sc.picks, l, n, top_k);
+                try k.prompt.run(k, ek.router, stream, l, x + at * x_stride * 2, x_stride, y, n, scratch, plan_buf, y, null, slots);
+            } else {
+                const scratch = try common.prompt.scratch(sc.picks, l, n, slots);
+                try k.prompt.run(k, ek.router, stream, l, x + at * x_stride * 2, x_stride, picks + at * slots * 4, n, scratch, plan_buf, y, count, slots);
+            }
         }
         return;
     }
@@ -337,6 +369,41 @@ pub fn run(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w
         return;
     }
     return compact(k, stream, w, sc, x, x_stride, picks, slots, rows, count, dims, width, limit, ey);
+}
+
+/// TF_GLM_EXL3_PROMPT_TAIL=1: whole-pass prompt EXL3 on flat [rows][top_k] picks at sc.picks, writing [rows][top_k][dims] ey.
+/// Prompt scratch sits at sc.picks + promptPicksBytes(rows), disjoint from both flat picks and ey.
+pub fn runPromptTail(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, x: u64, x_stride: usize, rows: usize, count: usize, dims: usize, width: usize, limit: f32, ey: u64) !void {
+    if (dims % 256 != 0 or width % 128 != 0) return error.UnreadableExl3;
+    const l = layer(w, count, dims, width, limit);
+    if (!common.prompt.eligible(l)) return error.UnreadableExl3;
+    const arena = sc.picks + promptPicksBytes(rows);
+    var at: usize = 0;
+    while (at < rows) : (at += prompt_rows) {
+        const n: usize = @min(prompt_rows, rows - at);
+        const y = ey + at * top_k * dims * 4;
+        const scratch = try common.prompt.scratch(arena, l, n, top_k);
+        try k.prompt.run(k, ek.router, stream, l, x + at * x_stride * 2, x_stride, sc.picks + at * top_k * 4, n, scratch, plan_buf, y, null, top_k);
+    }
+}
+
+/// Paired-chunk prompt EXL3 on tile=128 (TF_GLM_PAIR_EXPERTS=1 + TF_GLM_EXL3P_W128=1 or TF_GLM_EXL3P_V2=1):
+/// routes `ra + rb` rows once, reading each expert's weights once across both chunks and scattering into `ey_a` and `ey_b`.
+pub fn runPromptPair(k: *const Kernels, ek: *const experts.Kernels, stream: cuda.Stream, w: Experts, sc: Scratch, plan_buf: cuda.grouped.Plan, xa: u64, xb: u64, x_stride: usize, picks: u64, ra: usize, rb: usize, count: usize, dims: usize, width: usize, limit: f32, ey_a: u64, ey_b: u64, tail: bool, x3_cap_rows: usize) !void {
+    const rows = ra + rb;
+    if (rows == 0 or rows > prompt_rows or rows > x3_cap_rows) return error.UnreadableExl3;
+    if (dims % 256 != 0 or width % 128 != 0) return error.UnreadableExl3;
+    const l = layer(w, count, dims, width, limit);
+    if (!common.prompt.eligible(l)) return error.UnreadableExl3;
+    if (tail) {
+        const arena = sc.picks + promptPicksBytes(x3_cap_rows);
+        const scratch = try common.prompt.scratch(arena, l, rows, top_k);
+        try k.prompt.runPair(k, ek.router, stream, l, xa, xb, x_stride, sc.picks, ra, rb, scratch, plan_buf, ey_a, ey_b, null, top_k);
+    } else {
+        const slots = top_k + 1;
+        const scratch = try common.prompt.scratch(sc.picks, l, rows, slots);
+        try k.prompt.runPair(k, ek.router, stream, l, xa, xb, x_stride, picks, ra, rb, scratch, plan_buf, ey_a, ey_b, count, slots);
+    }
 }
 
 /// TF_GLM_MOE_DIRECT: compact's one chunk on picks top-k wrote flat at sc.picks; the slot rows stay at `directOut`.

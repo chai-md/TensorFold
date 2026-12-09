@@ -47,7 +47,7 @@ pub fn load(e: anytype, h: Held, how: anytype) !void {
         const w = try weights.load(e.gpa, e.io, e.d, e.stream, e.m.tools(), how.checkpoint, e.c, s, how.layers, how.mtp);
         l.w = try @import("cuda_load_owner.zig").finish(w, how.tiler, @TypeOf(how.tiler).apply);
         errdefer l.w.deinit();
-        l.bp = try fw.Buffers.init(e.d, &l.w, e.bp.rows, true, e.capacity);
+        l.bp = try fw.Buffers.initPromptTailOrPlain(e.d, &l.w, e.bp.rows, e.capacity, e.settings.exl3_prompt_tail);
         errdefer l.bp.deinit();
         l.bd = try fw.Buffers.init(e.d, &l.w, fw.window_rows, false, e.capacity);
         errdefer l.bd.deinit();

@@ -15,11 +15,38 @@ const Record = struct {
     var divisor: [16]i32 = undefined;
     var outputs: [16]u64 = undefined;
     var skip: [16]i32 = undefined;
+    var down_slots: [16]i32 = undefined;
+    var down_yrow: [16]i32 = undefined;
+    var route_picks: [16]u64 = undefined;
+    var up_xg: [16]u64 = undefined;
     var routes: usize = 0;
     var item_calls: usize = 0;
     var item_outputs: [16]u64 = undefined;
     var item_picks: [16]u64 = undefined;
     var item_pairs: [16]i32 = undefined;
+    var topk_flat: u64 = 0;
+    var put_slot_calls: usize = 0;
+    var combine_calls: usize = 0;
+    var combine_tail_calls: usize = 0;
+    var tail_y: [8]u64 = undefined;
+    var tail_sy: [8]u64 = undefined;
+    var tail_wts: [8]u64 = undefined;
+    var tail_out: [8]u64 = undefined;
+    var tail_slots: [8]i32 = undefined;
+    var w80_tile: i32 = 0;
+    var w80_gu_id: usize = 0;
+    var w80_gu_grid: [3]u32 = .{ 0, 0, 0 };
+    var w80_gu_block: u32 = 0;
+    var w80_gu_shared: u32 = 0;
+    var w80_dn_id: usize = 0;
+    var w80_dn_grid: [3]u32 = .{ 0, 0, 0 };
+    var w80_dn_block: u32 = 0;
+    var w80_dn_shared: u32 = 0;
+    var rot_in_calls: usize = 0;
+    var rotate_calls: usize = 0;
+    var w128_dn_y: u64 = 0;
+    var w128_dn_y2: u64 = 0;
+    var w128_dn_split_p: i32 = 0;
 
     fn reset() void {
         copies = 0;
@@ -28,6 +55,18 @@ const Record = struct {
         decode = 0;
         routes = 0;
         item_calls = 0;
+        topk_flat = 0;
+        put_slot_calls = 0;
+        combine_calls = 0;
+        combine_tail_calls = 0;
+        w80_tile = 0;
+        w80_gu_id = 0;
+        w80_dn_id = 0;
+        rot_in_calls = 0;
+        rotate_calls = 0;
+        w128_dn_y = 0;
+        w128_dn_y2 = 0;
+        w128_dn_split_p = 0;
     }
     fn arg(comptime T: type, args: ?[*]?*anyopaque, index: usize) T {
         return @as(*const T, @ptrCast(@alignCast(args.?[index].?))).*;
@@ -36,20 +75,47 @@ const Record = struct {
         copies += 1;
         return 0;
     }
-    fn launch(f: cuda.abi.Function, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: cuda.abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) c_int {
+    fn launch(f: cuda.abi.Function, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, _: c_uint, _: c_uint, sh: c_uint, _: cuda.abi.Stream, args: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) c_int {
         switch (@intFromPtr(f)) {
             1, 2 => {
+                route_picks[routes] = arg(u64, args, 0);
                 pairs[routes] = arg(i32, args, 1);
                 experts[routes] = arg(i32, args, 2);
+                if (@intFromPtr(f) == 1) w80_tile = arg(i32, args, 3);
                 routes += 1;
             },
+            3 => {
+                w80_tile = arg(i32, args, 2);
+            },
+            5 => rot_in_calls += 1,
+            6 => rotate_calls += 1,
+            40, 41, 43, 44 => {
+                w80_gu_id = @intFromPtr(f);
+                w80_gu_grid = .{ gx, gy, gz };
+                w80_gu_block = bx;
+                w80_gu_shared = sh;
+            },
+            42, 45 => {
+                w80_dn_id = @intFromPtr(f);
+                w80_dn_grid = .{ gx, gy, gz };
+                w80_dn_block = bx;
+                w80_dn_shared = sh;
+                if (@intFromPtr(f) == 45) {
+                    w128_dn_y = arg(u64, args, 6);
+                    w128_dn_y2 = arg(u64, args, 7);
+                    w128_dn_split_p = arg(i32, args, 8);
+                }
+            },
             7 => {
+                up_xg[up] = arg(u64, args, 0);
                 divisor[up] = arg(i32, args, 13);
                 up += 1;
             },
             8 => {
                 outputs[down] = arg(u64, args, 6);
                 skip[down] = arg(i32, args, 9);
+                down_slots[down] = arg(i32, args, 10);
+                down_yrow[down] = arg(i32, args, 11);
                 down += 1;
             },
             10 => {
@@ -64,6 +130,17 @@ const Record = struct {
                 item_calls += 1;
             },
             9 => decode += 1,
+            30 => topk_flat = arg(u64, args, 8),
+            31 => put_slot_calls += 1,
+            32 => combine_calls += 1,
+            33 => {
+                tail_y[combine_tail_calls] = arg(u64, args, 0);
+                tail_sy[combine_tail_calls] = arg(u64, args, 1);
+                tail_wts[combine_tail_calls] = arg(u64, args, 2);
+                tail_out[combine_tail_calls] = arg(u64, args, 3);
+                tail_slots[combine_tail_calls] = arg(i32, args, 5);
+                combine_tail_calls += 1;
+            },
             else => {},
         }
         return 0;
@@ -191,4 +268,119 @@ test "GLM EXL3 prompt: shared-id guards precede payload loads and late-guard con
     try t.expectEqual(@as(usize, 2), std.mem.count(u8, bad, "if (e == skip) return;"));
     try t.expect(!guarded(bad, "void prompt_gu(", "tgateup<"));
     try t.expect(!guarded(bad, "void prompt_down(", "members[first"));
+}
+
+test "GLM EXL3 prompt: exl3p_w80 routes with tile 80 and launches 256-thread kernels with smem <= baseline" {
+    for ([_]bool{ true, false }) |shared| {
+        Record.reset();
+        var d: cuda.Driver = undefined;
+        d.api.cuLaunchKernel = Record.launch;
+        d.api.cuLaunchKernelEx = glm.pdl.forwardEx(Record.launch);
+        d.api.cuMemcpy2DAsync_v2 = Record.copy;
+        var k: glm.exl3.Kernels = undefined;
+        inline for (.{ "group", "rot_in", "gateup", "down_combine" }, .{ 9, 5, 13, 14 }) |field, id| @field(k, field) = Record.function(&d, id);
+        k.grouped = .{ Record.function(&d, 10), Record.function(&d, 11), Record.function(&d, 12) };
+        k.prompt = .{
+            .rotate = Record.function(&d, 6),
+            .gateup = Record.function(&d, 7),
+            .down = Record.function(&d, 8),
+            .gateup_k6 = Record.function(&d, 21),
+            .down_k6 = Record.function(&d, 22),
+            .gateup_m = @splat(Record.function(&d, 23)),
+            .down_m = @splat(Record.function(&d, 24)),
+            .exl3p = true,
+            .exl3p_w80 = true,
+            .gateup_w80 = Record.function(&d, 40),
+            .gateup_w80_shx = Record.function(&d, 41),
+            .down_w80 = Record.function(&d, 42),
+        };
+        var ek: glm.experts.Kernels = undefined;
+        ek.router.plan_wm = null;
+        ek.router.plan_rows_wm = null;
+        inline for (.{ "plan_small", "plan_rows", "plan_rank", "plan_offsets", "plan_scatter", "plan_rank_rows", "plan_scatter_rows" }, .{ 1, 18, 2, 3, 4, 19, 20 }) |field, id| @field(ek.router, field) = Record.function(&d, id);
+        const w = glm.exl3.Experts{ .gt = 101, .ut = 102, .dt = 103, .k2 = 104, .suh_g = 105, .suh_u = 106, .svh_g = 107, .svh_u = 108, .suh_d = 109, .svh_d = 110, .shx = shared };
+        const sc = glm.exl3.Scratch{ .picks = 0x100000000, .xg = 0, .xu = 0, .z = 0 };
+        const plan = cuda.grouped.Plan{ .members = 201, .items = 202, .counts = 203, .rank = 204, .hist = 205 };
+        try glm.exl3.run(&k, &ek, .{ .d = &d, .handle = null }, w, sc, plan, 0x200000000, 4096, 0x300000000, 9, 2048, 288, 4096, 1024, 7, true, 0x400000000, 0);
+        try t.expectEqual(@as(i32, 80), Record.w80_tile);
+        try t.expectEqual(@as(usize, if (shared) 41 else 40), Record.w80_gu_id);
+        try t.expectEqual(@as(usize, 42), Record.w80_dn_id);
+        try t.expectEqual(@as(u32, 256), Record.w80_gu_block);
+        try t.expectEqual(@as(u32, 256), Record.w80_dn_block);
+        try t.expectEqual(cuda.exl3_experts.prompt.smemBytesW80(8, shared, false), Record.w80_gu_shared);
+        try t.expectEqual(cuda.exl3_experts.prompt.smemBytesW80(8, true, true), Record.w80_dn_shared);
+        const expected_items: u32 = @intCast(cuda.grouped.maxItems(2048 * 9, 289, 80));
+        try t.expectEqual([3]u32{ 8, expected_items, 1 }, Record.w80_gu_grid);
+        try t.expectEqual([3]u32{ 16, expected_items, 1 }, Record.w80_dn_grid);
+    }
+}
+
+test "GLM EXL3 prompt: exl3p_w128 routes with tile 128 at 256 threads, supports fused_rot for shx=false and paired chunks" {
+    for ([_]bool{ true, false }) |shared| for ([_]bool{ false, true }) |fused_rot| {
+        Record.reset();
+        var d: cuda.Driver = undefined;
+        d.api.cuLaunchKernel = Record.launch;
+        d.api.cuLaunchKernelEx = glm.pdl.forwardEx(Record.launch);
+        d.api.cuMemcpy2DAsync_v2 = Record.copy;
+        var k: glm.exl3.Kernels = undefined;
+        inline for (.{ "group", "rot_in", "gateup", "down_combine" }, .{ 9, 5, 13, 14 }) |field, id| @field(k, field) = Record.function(&d, id);
+        k.grouped = .{ Record.function(&d, 10), Record.function(&d, 11), Record.function(&d, 12) };
+        k.prompt = .{
+            .rotate = Record.function(&d, 6),
+            .gateup = Record.function(&d, 7),
+            .down = Record.function(&d, 8),
+            .gateup_k6 = Record.function(&d, 21),
+            .down_k6 = Record.function(&d, 22),
+            .gateup_m = @splat(Record.function(&d, 23)),
+            .down_m = @splat(Record.function(&d, 24)),
+            .exl3p = true,
+            .exl3p_w128 = true,
+            .exl3p_fused_rot = fused_rot,
+            .pdl = true,
+            .gateup_w128 = Record.function(&d, 43),
+            .gateup_w128_rot = Record.function(&d, 44),
+            .down_w128 = Record.function(&d, 45),
+        };
+        var ek: glm.experts.Kernels = undefined;
+        ek.router.plan_wm = null;
+        ek.router.plan_rows_wm = null;
+        inline for (.{ "plan_small", "plan_rows", "plan_rank", "plan_offsets", "plan_scatter", "plan_rank_rows", "plan_scatter_rows" }, .{ 1, 18, 2, 3, 4, 19, 20 }) |field, id| @field(ek.router, field) = Record.function(&d, id);
+        const w = glm.exl3.Experts{ .gt = 101, .ut = 102, .dt = 103, .k2 = 104, .suh_g = 105, .suh_u = 106, .svh_g = 107, .svh_u = 108, .suh_d = 109, .svh_d = 110, .shx = shared };
+        const sc = glm.exl3.Scratch{ .picks = 0x100000000, .xg = 0, .xu = 0, .z = 0 };
+        const plan = cuda.grouped.Plan{ .members = 201, .items = 202, .counts = 203, .rank = 204, .hist = 205 };
+        // Single 2048-row chunk
+        try glm.exl3.run(&k, &ek, .{ .d = &d, .handle = null }, w, sc, plan, 0x200000000, 4096, 0x300000000, 9, 2048, 288, 4096, 1024, 7, true, 0x400000000, 0);
+        try t.expectEqual(@as(i32, 128), Record.w80_tile);
+        const expect_rot = fused_rot and !shared;
+        try t.expectEqual(@as(usize, if (expect_rot) 44 else 43), Record.w80_gu_id);
+        try t.expectEqual(@as(usize, 45), Record.w80_dn_id);
+        try t.expectEqual(@as(u32, 256), Record.w80_gu_block);
+        try t.expectEqual(@as(u32, 256), Record.w80_dn_block);
+        try t.expectEqual(@as(usize, if (shared) 1 else 0), Record.rotate_calls);
+        try t.expectEqual(@as(usize, if (!shared and !fused_rot) 1 else 0), Record.rot_in_calls);
+        try t.expectEqual(cuda.exl3_experts.prompt.smemBytesW128(8), Record.w80_gu_shared);
+        try t.expectEqual(cuda.exl3_experts.prompt.smemBytesW128(8), Record.w80_dn_shared);
+        const expected_items: u32 = @intCast(cuda.grouped.maxItems(2048 * 9, 289, 128));
+        try t.expectEqual([3]u32{ 8, expected_items, 1 }, Record.w80_gu_grid);
+        try t.expectEqual([3]u32{ 32, expected_items, 1 }, Record.w80_dn_grid);
+        try t.expectEqual(@as(u64, 0x400000000), Record.w128_dn_y);
+        try t.expectEqual(@as(u64, 0), Record.w128_dn_y2);
+
+        // Paired 2048+2048=4096-row chunk (TF_GLM_PAIR_EXPERTS=1 + TF_GLM_EXL3P_W128=1)
+        Record.reset();
+        try glm.exl3.runPromptPair(&k, &ek, .{ .d = &d, .handle = null }, w, sc, plan, 0x200000000, 0x280000000, 4096, 0x300000000, 2048, 2048, 288, 4096, 1024, 7, 0x400000000, 0x500000000, true, 4096);
+        try t.expectEqual(@as(i32, 128), Record.w80_tile);
+        try t.expectEqual(@as(usize, if (expect_rot) 44 else 43), Record.w80_gu_id);
+        try t.expectEqual(@as(usize, 45), Record.w80_dn_id);
+        try t.expectEqual(@as(u32, 256), Record.w80_gu_block);
+        try t.expectEqual(@as(u32, 256), Record.w80_dn_block);
+        try t.expectEqual(@as(usize, if (shared) 2 else 0), Record.rotate_calls);
+        try t.expectEqual(@as(usize, if (!shared and !fused_rot) 2 else 0), Record.rot_in_calls);
+        const expected_pair_items: u32 = @intCast(cuda.grouped.maxItems(4096 * 8, 288, 128));
+        try t.expectEqual([3]u32{ 8, expected_pair_items, 1 }, Record.w80_gu_grid);
+        try t.expectEqual([3]u32{ 32, expected_pair_items, 1 }, Record.w80_dn_grid);
+        try t.expectEqual(@as(u64, 0x400000000), Record.w128_dn_y);
+        try t.expectEqual(@as(u64, 0x500000000), Record.w128_dn_y2);
+        try t.expectEqual(@as(i32, 2048 * 8), Record.w128_dn_split_p);
+    };
 }

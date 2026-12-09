@@ -24,6 +24,22 @@ pub const Settings = struct {
     keep_seqs: bool = false, // TF_GLM_KEEP_SEQS: 1 (a released slot keeps its sequence for its next request)
     pair: bool = true, // TF_GLM_PROMPT_PAIR: 1 (while no stream decodes, a prompt step takes two chunks, each one's exchanges under the other's sites) or 0
     pair_experts: bool = false, // TF_GLM_PAIR_EXPERTS=1: paired chunks share 128-pair NVFP4 routed-expert items (0: two 64-pair passes)
+    pair_drafter: bool = false, // TF_GLM_PAIR_DRAFTER=1: paired prefill before the DFlash2 window, and skip target MTP KV commit with a drafter
+    exl3p: bool = false, // TF_GLM_EXL3P=1: EXL3 prompt kernels use the ported 1.3.5 exl3p fast path (default 0)
+    exl3p_v2: bool = false, // TF_GLM_EXL3P_V2=1: EXL3 prompt kernels use 128-member 16-warp exl3p_v2 fast path (default 0)
+    exl3p_w80: bool = false, // TF_GLM_EXL3P_W80=1: EXL3 prompt kernels use 80-member 8-warp 2-CTA/SM exl3p_w80 fast path (default 0)
+    exl3p_w128: bool = false, // TF_GLM_EXL3P_W128=1: EXL3 prompt kernels use 128-member 8-warp 2-CTA/SM exl3p_w128 fast path (default 0)
+    exl3p_fused_rot: bool = false, // TF_GLM_EXL3P_FUSED_ROT=1: fuse rot_in into w128 gateup when !shared_input (requires TF_GLM_EXL3P_W128=1; default 0)
+    mm_s2: bool = false, // TF_GLM_MM_S2=1: packed prompts use the ported 1.3.5 2-stage glm_mm{4,6,8}_128s2 kernels (default 0)
+    mm_s2_v2: bool = false, // TF_GLM_MM_S2_V2=1: packed prompts use fast-decode glm_mm{4,6,8}_128s2_v2 kernels (default 0)
+    mm_64x128: bool = false, // TF_GLM_MM_64X128=1: packed prompts use 3-stage BM=64 BN=128 glm_mm{4,6,8}_64x128s3 kernels (default 0)
+    absorb_mma: bool = false, // TF_GLM_ABSORB_MMA=1: prompt MLA absorb_q/expand_v use tensor-core GEMM (default 0; NLL-equivalent, not bitwise SIMT)
+    mla_fused: bool = false, // TF_GLM_MLA_FUSED=1: prompt sparse MLA fuses chunk+merge for lw=512 and shrinks prefill partials (default 0)
+    mla_dense_fused: bool = false, // TF_GLM_MLA_DENSE_FUSED=1: prompt dense MLA fuses chunk+merge for lw=512 with zero partials (requires TF_GLM_MLA_FUSED=1; default 0)
+    buf_alias: bool = false, // TF_GLM_BUF_ALIAS=1: prompt scratch aliases disjoint phases and drops provably dead buffers (default 0)
+    kda_grid: bool = false, // TF_GLM_KDA_GRID=1: KDA step_kernel launches grid (parts, heads) for L2 residency (default 0)
+    exl3_prompt_tail: bool = false, // TF_GLM_EXL3_PROMPT_TAIL=1: EXL3 prompt MoE uses flat top_k picks, 8-slot ey, skips put_slot and sums with combine_tail (default 0)
+    prefill_roce: bool = false, // TF_GLM_PREFILL_ROCE=1: prefill gather resolves through the RoCE all-gather when it fits (default 0)
     index_split: u32 = 2048, // TF_GLM_INDEX_SPLIT: from this position on, rank 0 splits a prompt chunk's indexer rows (0: never)
     heat: ?heat.Bands = null, // TF_HEAT_HIGH and TF_HEAT_LOW (upstream's names): a prompt chunk waits on every rank's hottest zone
     layers: u32 = 0, // TF_GLM_LAYERS: the first this many layers only, a thin model for one-GPU checks (0: all)
@@ -134,6 +150,110 @@ pub const Settings = struct {
                 problem.* = "TF_GLM_PAIR_EXPERTS: 0 or 1";
                 return error.BadSetting;
             }
+        }
+        if (get("TF_GLM_PAIR_DRAFTER")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.pair_drafter = true else if (std.mem.eql(u8, v, "0")) s.pair_drafter = false else {
+                problem.* = "TF_GLM_PAIR_DRAFTER: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (get("TF_GLM_EXL3P")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.exl3p = true else if (std.mem.eql(u8, v, "0")) s.exl3p = false else {
+                problem.* = "TF_GLM_EXL3P: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (get("TF_GLM_EXL3P_V2")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.exl3p_v2 = true else if (std.mem.eql(u8, v, "0")) s.exl3p_v2 = false else {
+                problem.* = "TF_GLM_EXL3P_V2: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (get("TF_GLM_EXL3P_W80")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.exl3p_w80 = true else if (std.mem.eql(u8, v, "0")) s.exl3p_w80 = false else {
+                problem.* = "TF_GLM_EXL3P_W80: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (get("TF_GLM_EXL3P_W128")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.exl3p_w128 = true else if (std.mem.eql(u8, v, "0")) s.exl3p_w128 = false else {
+                problem.* = "TF_GLM_EXL3P_W128: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (get("TF_GLM_EXL3P_FUSED_ROT")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.exl3p_fused_rot = true else if (std.mem.eql(u8, v, "0")) s.exl3p_fused_rot = false else {
+                problem.* = "TF_GLM_EXL3P_FUSED_ROT: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (get("TF_GLM_MM_S2")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.mm_s2 = true else if (std.mem.eql(u8, v, "0")) s.mm_s2 = false else {
+                problem.* = "TF_GLM_MM_S2: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (get("TF_GLM_MM_S2_V2")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.mm_s2_v2 = true else if (std.mem.eql(u8, v, "0")) s.mm_s2_v2 = false else {
+                problem.* = "TF_GLM_MM_S2_V2: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (get("TF_GLM_MM_64X128")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.mm_64x128 = true else if (std.mem.eql(u8, v, "0")) s.mm_64x128 = false else {
+                problem.* = "TF_GLM_MM_64X128: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (get("TF_GLM_ABSORB_MMA")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.absorb_mma = true else if (std.mem.eql(u8, v, "0")) s.absorb_mma = false else {
+                problem.* = "TF_GLM_ABSORB_MMA: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (get("TF_GLM_MLA_FUSED")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.mla_fused = true else if (std.mem.eql(u8, v, "0")) s.mla_fused = false else {
+                problem.* = "TF_GLM_MLA_FUSED: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (get("TF_GLM_MLA_DENSE_FUSED")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.mla_dense_fused = true else if (std.mem.eql(u8, v, "0")) s.mla_dense_fused = false else {
+                problem.* = "TF_GLM_MLA_DENSE_FUSED: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (get("TF_GLM_BUF_ALIAS")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.buf_alias = true else if (std.mem.eql(u8, v, "0")) s.buf_alias = false else {
+                problem.* = "TF_GLM_BUF_ALIAS: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (get("TF_GLM_KDA_GRID")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.kda_grid = true else if (std.mem.eql(u8, v, "0")) s.kda_grid = false else {
+                problem.* = "TF_GLM_KDA_GRID: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (get("TF_GLM_EXL3_PROMPT_TAIL")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.exl3_prompt_tail = true else if (std.mem.eql(u8, v, "0")) s.exl3_prompt_tail = false else {
+                problem.* = "TF_GLM_EXL3_PROMPT_TAIL: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (get("TF_GLM_PREFILL_ROCE")) |v| {
+            if (std.mem.eql(u8, v, "1")) s.prefill_roce = true else if (std.mem.eql(u8, v, "0")) s.prefill_roce = false else {
+                problem.* = "TF_GLM_PREFILL_ROCE: 0 or 1";
+                return error.BadSetting;
+            }
+        }
+        if (s.mla_dense_fused and !s.mla_fused) {
+            problem.* = "TF_GLM_MLA_DENSE_FUSED=1 requires TF_GLM_MLA_FUSED=1";
+            return error.BadSetting;
+        }
+        if (s.exl3p_fused_rot and !s.exl3p_w128) {
+            problem.* = "TF_GLM_EXL3P_FUSED_ROT=1 requires TF_GLM_EXL3P_W128=1";
+            return error.BadSetting;
         }
         if (get("TF_GLM_OVERLAP_PIECES")) |v| {
             s.pieces = std.fmt.parseInt(u32, v, 10) catch 0;
@@ -258,7 +378,7 @@ pub fn toolPieces(s: *Settings, comptime get: *const fn ([:0]const u8) ?[]const 
 
 /// What every rank must agree on, as bytes the communicator carries.
 pub const Fingerprint = extern struct {
-    layout: u32 = 25, // this struct's version (24, plus TF_GLM_KV_SPLIT)
+    layout: u32 = 34, // this struct's version (33, plus TF_GLM_KV_SPLIT; 32, plus prefill_roce)
     world: u32,
     rank: u32,
     kv8: u32 = 0,
@@ -273,6 +393,22 @@ pub const Fingerprint = extern struct {
     pieces: u32,
     pair: u32, // TF_GLM_PROMPT_PAIR: rank 0's paired steps need the second chunk's buffers on every rank
     pair_experts: u32 = 0, // TF_GLM_PAIR_EXPERTS: every rank sizes the joint plan and twin scratch alike
+    pair_drafter: u32 = 0, // TF_GLM_PAIR_DRAFTER: every rank pairs prefill and skips target MTP KV commit with a drafter alike
+    exl3p: u32 = 0, // TF_GLM_EXL3P: every rank chooses the exl3p prompt fast path alike
+    exl3p_v2: u32 = 0, // TF_GLM_EXL3P_V2: every rank chooses the 128-member exl3p_v2 prompt fast path alike
+    exl3p_w80: u32 = 0, // TF_GLM_EXL3P_W80: every rank chooses the 80-member 2-CTA/SM exl3p_w80 prompt fast path alike
+    exl3p_w128: u32 = 0, // TF_GLM_EXL3P_W128: every rank chooses the 128-member 2-CTA/SM exl3p_w128 prompt fast path alike
+    exl3p_fused_rot: u32 = 0, // TF_GLM_EXL3P_FUSED_ROT: every rank fuses rot_in into w128 gateup alike
+    mm_s2: u32 = 0, // TF_GLM_MM_S2: every rank chooses the 2-stage packed prompt GEMM alike
+    mm_s2_v2: u32 = 0, // TF_GLM_MM_S2_V2: every rank chooses the fast-decode 2-stage packed prompt GEMM alike
+    mm_64x128: u32 = 0, // TF_GLM_MM_64X128: every rank chooses the 3-stage 64x128 packed prompt GEMM alike
+    absorb_mma: u32 = 0, // TF_GLM_ABSORB_MMA: every rank chooses the tensor-core MLA absorb_q/expand_v path alike
+    mla_fused: u32 = 0, // TF_GLM_MLA_FUSED: every rank chooses fused sparse MLA and sizes prefill partials alike
+    mla_dense_fused: u32 = 0, // TF_GLM_MLA_DENSE_FUSED: every rank chooses fused dense MLA and omits prefill partials alike
+    buf_alias: u32 = 0, // TF_GLM_BUF_ALIAS: every rank uses phase-union prompt buffer aliasing alike
+    kda_grid: u32 = 0, // TF_GLM_KDA_GRID: every rank launches KDA step_kernel with the same grid order alike
+    exl3_prompt_tail: u32 = 0, // TF_GLM_EXL3_PROMPT_TAIL: every rank uses flat top_k EXL3 prompt picks and combine_tail alike
+    prefill_roce: u32 = 0, // TF_GLM_PREFILL_ROCE: every rank uses RoCE for prefill gather alike
     layers: u32, // TF_GLM_LAYERS (0: all)
     mtp: u32, // 1: the MTP head loads and runs (drafts on); 2: and DFlash2 (--drafter), whose rounds gather
     vision: u32 = 0, // --vision's image tokens (0: off): rank 0 sends image rows every rank must hold
@@ -315,6 +451,22 @@ pub const Fingerprint = extern struct {
         pieces,
         pair,
         pair_experts,
+        pair_drafter,
+        exl3p,
+        exl3p_v2,
+        exl3p_w80,
+        exl3p_w128,
+        exl3p_fused_rot,
+        mm_s2,
+        mm_s2_v2,
+        mm_64x128,
+        absorb_mma,
+        mla_fused,
+        mla_dense_fused,
+        buf_alias,
+        kda_grid,
+        exl3_prompt_tail,
+        prefill_roce,
         layers,
         mtp,
         vision,
@@ -365,6 +517,22 @@ pub const Fingerprint = extern struct {
             .pieces = s.pieces,
             .pair = @intFromBool(s.pair),
             .pair_experts = @intFromBool(s.pair_experts),
+            .pair_drafter = @intFromBool(s.pair_drafter),
+            .exl3p = @intFromBool(s.exl3p),
+            .exl3p_v2 = @intFromBool(s.exl3p_v2),
+            .exl3p_w80 = @intFromBool(s.exl3p_w80),
+            .exl3p_w128 = @intFromBool(s.exl3p_w128),
+            .exl3p_fused_rot = @intFromBool(s.exl3p_fused_rot),
+            .mm_s2 = @intFromBool(s.mm_s2),
+            .mm_s2_v2 = @intFromBool(s.mm_s2_v2),
+            .mm_64x128 = @intFromBool(s.mm_64x128),
+            .absorb_mma = @intFromBool(s.absorb_mma),
+            .mla_fused = @intFromBool(s.mla_fused),
+            .mla_dense_fused = @intFromBool(s.mla_dense_fused),
+            .buf_alias = @intFromBool(s.buf_alias),
+            .kda_grid = @intFromBool(s.kda_grid),
+            .exl3_prompt_tail = @intFromBool(s.exl3_prompt_tail),
+            .prefill_roce = @intFromBool(s.prefill_roce),
             .layers = s.layers,
             .mtp = @intFromBool(mtp),
             .roce_multi = @intFromBool(s.roce_multi),
@@ -410,6 +578,22 @@ pub fn mismatch(all: []const Fingerprint) ?Mismatch {
             "pieces",
             "pair",
             "pair_experts",
+            "pair_drafter",
+            "exl3p",
+            "exl3p_v2",
+            "exl3p_w80",
+            "exl3p_w128",
+            "exl3p_fused_rot",
+            "mm_s2",
+            "mm_s2_v2",
+            "mm_64x128",
+            "absorb_mma",
+            "mla_fused",
+            "mla_dense_fused",
+            "buf_alias",
+            "kda_grid",
+            "exl3_prompt_tail",
+            "prefill_roce",
             "layers",
             "mtp",
             "vision",
@@ -545,6 +729,22 @@ fn explain(f: Fingerprint.Field) []const u8 {
         .pieces => "TF_GLM_OVERLAP_PIECES",
         .pair => "TF_GLM_PROMPT_PAIR",
         .pair_experts => "TF_GLM_PAIR_EXPERTS",
+        .pair_drafter => "TF_GLM_PAIR_DRAFTER",
+        .exl3p => "TF_GLM_EXL3P",
+        .exl3p_v2 => "TF_GLM_EXL3P_V2",
+        .exl3p_w80 => "TF_GLM_EXL3P_W80",
+        .exl3p_w128 => "TF_GLM_EXL3P_W128",
+        .exl3p_fused_rot => "TF_GLM_EXL3P_FUSED_ROT",
+        .mm_s2 => "TF_GLM_MM_S2",
+        .mm_s2_v2 => "TF_GLM_MM_S2_V2",
+        .mm_64x128 => "TF_GLM_MM_64X128",
+        .absorb_mma => "TF_GLM_ABSORB_MMA",
+        .mla_fused => "TF_GLM_MLA_FUSED",
+        .mla_dense_fused => "TF_GLM_MLA_DENSE_FUSED",
+        .buf_alias => "TF_GLM_BUF_ALIAS",
+        .kda_grid => "TF_GLM_KDA_GRID",
+        .exl3_prompt_tail => "TF_GLM_EXL3_PROMPT_TAIL",
+        .prefill_roce => "TF_GLM_PREFILL_ROCE",
         .layers => "TF_GLM_LAYERS",
         .mtp => "--no-drafts given to some ranks and not others",
         .vision => "--vision (or its image tokens) given to some ranks and not others",

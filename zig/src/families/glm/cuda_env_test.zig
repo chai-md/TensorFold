@@ -14,6 +14,7 @@ const switches = [_]Name{
     .{ .name = "TF_GLM_VISION_HOST" },
     .{ .name = "TF_GLM_VISION_FUSED" },
     .{ .name = "TF_GLM_PROF" },
+    .{ .name = "TF_GLM_EXL3_STATS" },
     .{ .name = "TF_GLM_LINK_WAIT" },
     .{ .name = "TF_GLM_PDL", .default = true },
     .{ .name = "TF_GLM_PROMPT_STEPS", .default = true },

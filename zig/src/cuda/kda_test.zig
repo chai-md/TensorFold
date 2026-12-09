@@ -16,7 +16,7 @@ const Capture = struct {
     var count: usize = 0;
     var symbols: usize = 0;
     fn get(out: *cuda.abi.Function, _: cuda.abi.Module, name: [*:0]const u8) callconv(.c) cuda.abi.Result {
-        const names = [_][]const u8{ "chain", "replay", "replay_layers", "prep", "step", "out" };
+        const names = [_][]const u8{ "chain", "replay", "replay_layers", "prep", "step", "out", "step_swapped" };
         inline for (names, 1..) |suffix, id| if (std.mem.eql(u8, std.mem.span(name), "tf_glm_kda_" ++ suffix)) {
             out.* = @ptrFromInt(id);
             symbols += 1;
@@ -31,7 +31,7 @@ const Capture = struct {
             2 => &.{ 4, 8, 8, 8, 8, 8, 4, 8 },
             3 => &.{ 4, 8, 8, 8, 8, 8, 8, 8, 8, 4, 8 },
             4 => &.{ 4, 8, 4, 4, 8, 4, 8, 8, 8, 8, 4, 8, 8, 8, 8, 8 },
-            5 => &.{ 4, 8, 8, 8, 8, 8, 8, 4, 8, 8 },
+            5, 7 => &.{ 4, 8, 8, 8, 8, 8, 8, 4, 8, 8 },
             6 => &.{ 4, 8, 8, 4, 8, 4, 8 },
             else => unreachable,
         };
@@ -62,8 +62,9 @@ test "shared KDA: fused, wide, cuts and layered replay preserve every predecesso
     const stream: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(0x1234) };
     Capture.symbols = 0;
     const ks = try kda.Kernels.load(.{ .d = &d, .handle = null });
-    try std.testing.expectEqual(@as(usize, 6), Capture.symbols);
+    try std.testing.expectEqual(@as(usize, 7), Capture.symbols);
     try std.testing.expect(!ks.pdl); // a default load launches plain (cuLaunchKernel, as captured below)
+    try std.testing.expect(!ks.swap_grid); // TF_GLM_KDA_GRID=0 by default
     const prev = cast(old.Kernels, ks);
     const s: kda.Saves = .{ .out = 0x100000001, .state_out = 0x200000002, .k = 0x300000003, .v = 0x400000004, .g = 0x500000005, .b = 0x600000006 };
     const w: kda.Wide = .{ .q = 0x700000007, .y = 0x800000008 };
@@ -126,4 +127,33 @@ test "shared KDA: a model's head widths and conv taps other than the kernels' ar
     try kda.geometry(128, 128, 4);
     for ([_][3]usize{ .{ 64, 128, 4 }, .{ 128, 64, 4 }, .{ 256, 256, 4 }, .{ 128, 128, 3 }, .{ 128, 128, 5 }, .{ 0, 0, 0 } }) |g|
         try std.testing.expectError(error.KdaGeometry, kda.geometry(g[0], g[1], g[2]));
+}
+
+test "shared KDA: swap_grid launches tf_glm_kda_step_swapped with grid (parts, heads) and identical args" {
+    var d: cuda.Driver = undefined;
+    d.api.cuLaunchKernel = Capture.launch;
+    d.api.cuModuleGetFunction = Capture.get;
+    const stream: cuda.Stream = .{ .d = &d, .handle = @ptrFromInt(0x1234) };
+    Capture.symbols = 0;
+    var ks = try kda.Kernels.load(.{ .d = &d, .handle = null });
+    const s: kda.Saves = .{ .out = 0x100000001, .state_out = 0x200000002, .k = 0x300000003, .v = 0x400000004, .g = 0x500000005, .b = 0x600000006 };
+    const w: kda.Wide = .{ .q = 0x700000007, .y = 0x800000008 };
+    for ([_]usize{ 1, 21, 32, 64 }) |heads| for ([_]usize{ 3, 64, 4096 }) |rows| {
+        const n = heads * kda.dk;
+        const c: kda.Chain = .{ .heads = heads, .p = 0x900000009, .p_stride = 3 * n + 256 + heads, .b_off = 3 * n + 256, .a = 0xa0000000a, .a_stride = n, .g = 0xb0000000b, .g_stride = n, .conv_state = 0xc0000000c, .conv_w = 0xd0000000d, .state_in = 0xe0000000e, .a_log = 0xf0000000f, .dt_bias = 0x1000000010, .norm_w = 0x1100000011, .eps = 1e-6, .lower = -5 };
+        ks.swap_grid = false;
+        Capture.count = 0;
+        try kda.chain(&ks, stream, c, rows, s, w);
+        var expected = Capture.calls;
+        try std.testing.expectEqual(@as(usize, 3), Capture.count);
+        try std.testing.expectEqual(@as(usize, 5), expected[1].id);
+        try std.testing.expectEqual([3]u32{ @intCast(heads), kda.dv / 4 / 8, 1 }, expected[1].grid);
+
+        ks.swap_grid = true;
+        Capture.count = 0;
+        try kda.chain(&ks, stream, c, rows, s, w);
+        expected[1].id = 7;
+        expected[1].grid = .{ kda.dv / 4 / 8, @intCast(heads), 1 };
+        try equal(expected[0..3]);
+    };
 }

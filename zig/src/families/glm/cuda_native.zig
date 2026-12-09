@@ -524,7 +524,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.RendezvousDisagree => "NCCL_COMM_ID differs from --master:--master-port: give one of them, or equal values",
         error.MasterTooLong => "--master: too long for NCCL's root address (host:port in 320 bytes); give rank 0's address",
         error.RankMismatch => "the ranks' settings differ (each rank's log names the one): start them alike",
-        error.Fp8OnPages => "--kv-cache fp8 keeps a window per stream: unset TF_KV_PAGES, or set it to auto or off",
+        error.Fp8OnPages => "unused: fp8 caches now keep pages as well as windows",
         error.BadKvShare => "TF_KV_SHARE: give how many states the prompt store over the KV pages keeps, or 0 or unset for off",
         error.GlmKvShareMoved => "TF_GLM_KV_SHARE is now TF_KV_SHARE, the prompt store every family on the KV pool shares: set that instead",
         error.GlmRequestStartsWithSharedKv => "TF_GLM_REQUEST_STARTS=1 cannot be used with TF_KV_SHARE above 0: unset request starts or disable shared KV",
@@ -573,15 +573,17 @@ test "TF_KV_PAGES: auto pages from two ranks, off and 0 give windows, all and ot
     }
 }
 
-test "TF_KV_PAGES with --kv-cache fp8: auto and off keep windows at every rank count, on and all are refused by name" {
+test "TF_KV_PAGES with --kv-cache fp8: auto pages from two ranks and keeps windows at one, as bf16 does" {
     for ([_]usize{ 1, 2, 3, 16 }) |w| {
-        try std.testing.expect(!try paging(null, w, true));
-        try std.testing.expect(!try paging("auto", w, true));
+        try std.testing.expectEqual(w >= 2, try paging(null, w, true));
+        try std.testing.expectEqual(w >= 2, try paging("auto", w, true));
         try std.testing.expect(!try paging("off", w, true));
         try std.testing.expect(!try paging("0", w, true));
-        for ([_][]const u8{ "on", "1", "all" }) |v| try std.testing.expectError(error.Fp8OnPages, paging(v, w, true));
+        for ([_][]const u8{ "on", "1", "all" }) |v| try std.testing.expect(try paging(v, w, true));
+        // and an E4M3 pool resolves exactly as a BF16 one does
+        try std.testing.expectEqual(try paging("auto", w, false), try paging("auto", w, true));
     }
-    for ([_]anyerror{ error.Fp8OnPages, error.GlmKvHostNeedsPages, error.KvSplitShare }) |e| try std.testing.expect(explain(null, e) != null);
+    for ([_]anyerror{ error.GlmKvHostNeedsPages, error.KvSplitShare }) |e| try std.testing.expect(explain(null, e) != null);
 }
 
 test "the plan's window, the context and a verify window, takes the pages of a stream's table at that capacity" {

@@ -41,11 +41,17 @@ pub const Packed = struct {
 pub const Kernels = struct {
     by_rows: [4]cuda.Function, // bf16: 16, 32, 64, 128 rows a block
     packed_rows: [3][4]cuda.Function, // 4, 6 and 8 bits, as by_rows
+    packed_prompt: [3]cuda.Function = undefined, // glm_mm4/6/8_128s2: packed prompts in two stages, two blocks an SM
+    packed_prompt_v2: [3]cuda.Function = undefined, // glm_mm4/6/8_128s2_v2: fast bit-exact BF16x2 decode + precomputed cp.async
+    packed_prompt_64x128: [3]cuda.Function = undefined, // glm_mm4/6/8_64x128s3: BM=64, BN=128, 3 stages, 2 CTA/SM
     prompt: cuda.Function, // 128-row blocks, row blocks fastest: a prompt's blocks share each weight tile in L2
     reduce: cuda.Function,
     tile: cuda.Function,
     tile_packed: [3]cuda.Function, // glm_mm_tile4/6/8: packed rows and their scales into the tiles
     prompt_fixed_k: bool = false, // opt-in prompt experiment; never selected from the number of batched rows
+    packed_prompt_s2: bool = false, // TF_GLM_MM_S2=1: packed prompts use 2-stage glm_mm{4,6,8}_128s2 (default 0)
+    packed_prompt_s2_v2: bool = false, // TF_GLM_MM_S2_V2=1: packed prompts use 2-stage glm_mm{4,6,8}_128s2_v2 (default 0)
+    packed_prompt_wide: bool = false, // TF_GLM_MM_64X128=1: packed prompts use 3-stage 64x128 glm_mm{4,6,8}_64x128s3 (default 0)
     pdl: bool, // dependent launches: a matmul's weights stream in while the kernel before it finishes
 
     pub fn load(m: cuda.Module) !Kernels {
@@ -60,6 +66,12 @@ pub const Kernels = struct {
                 try k.packed_rows[wi][i].allowDynamicShared(sharedBytes(b, bm));
             }
             k.tile_packed[wi] = try m.function(std.fmt.comptimePrint("glm_mm_tile{d}", .{b}));
+            k.packed_prompt[wi] = try m.function(std.fmt.comptimePrint("glm_mm{d}_128s2", .{b}));
+            try k.packed_prompt[wi].allowDynamicShared(sharedBytesStages(b, 128, 2));
+            k.packed_prompt_v2[wi] = try m.function(std.fmt.comptimePrint("glm_mm{d}_128s2_v2", .{b}));
+            try k.packed_prompt_v2[wi].allowDynamicShared(sharedBytesStages(b, 128, 2));
+            k.packed_prompt_64x128[wi] = try m.function(std.fmt.comptimePrint("glm_mm{d}_64x128s3", .{b}));
+            try k.packed_prompt_64x128[wi].allowDynamicShared(sharedBytes64x128(b, 3));
         }
         try k.prompt.allowDynamicShared(smem(128));
         k.pdl = cuda_pdl.on();
@@ -79,8 +91,19 @@ fn smem(bm: usize) u32 {
 
 /// A block's shared memory: three stages of `bm` rows of x and a 64-column tile of weights (`bits / 2` words a lane).
 pub fn sharedBytes(bits: u8, bm: usize) u32 {
+    return sharedBytesStages(bits, bm, 3);
+}
+
+/// The same, at any pipeline depth: the two-stage prompt kernels ask for two.
+pub fn sharedBytesStages(bits: u8, bm: usize, stages: usize) u32 {
     const wpc: usize = if (bits == 16) 8 else bits / 2;
-    return @intCast(3 * (bm * 128 + 8 * 32 * wpc * 4 + 128));
+    return @intCast(stages * (bm * 128 + 8 * 32 * wpc * 4 + 128));
+}
+
+/// Shared memory for BM=64, BN=128 packed prompt kernels (16 column tiles, 256-byte scale table, `stages` stages).
+pub fn sharedBytes64x128(bits: u8, stages: usize) u32 {
+    const wpc: usize = bits / 2;
+    return @intCast(stages * (64 * 128 + 16 * 32 * wpc * 4 + 256));
 }
 
 /// K slices fixed by the shape: column tiles times slices reach the target, each slice at least 4 groups of 64.
@@ -126,7 +149,16 @@ pub fn matmul(k: *const Kernels, s: cuda.Stream, x: u64, ldx: usize, w: Tiled, o
         const row_blocks: u32 = @intCast((rows + bm - 1) / bm);
         if (big and wi == 0) {
             try cuda.launch.launch(k.prompt, .{ .grid = .{ .x = row_blocks, .y = cols }, .block = .{ .x = 256 }, .shared = smem(128), .pdl = k.pdl }, s, &a);
-        } else { // packed prompts take the 128-row bucket's blocks, one slice
+        } else if (big and k.packed_prompt_wide) { // TF_GLM_MM_64X128=1: 3-stage BM=64, BN=128, ROWS_FIRST, 2 CTA/SM
+            // ROWS_FIRST: blockIdx.x is the 64-row block and blockIdx.y is the 128-column tile.
+            const wide_row_blocks: u32 = @intCast((rows + 63) / 64);
+            const wide_cols: u32 = @intCast((w.n + 127) / 128);
+            try cuda.launch.launch(k.packed_prompt_64x128[wi - 1], .{ .grid = .{ .x = wide_row_blocks, .y = wide_cols, .z = @intCast(sk) }, .block = .{ .x = 256 }, .shared = sharedBytes64x128(w.bits, 3), .pdl = k.pdl }, s, &a);
+        } else if (big and (k.packed_prompt_s2_v2 or k.packed_prompt_s2)) { // TF_GLM_MM_S2(_V2)=1: packed prompts in two stages, two an SM
+            // ROWS_FIRST: the kernel reads the row block from blockIdx.x and the column tile from blockIdx.y.
+            const f = if (k.packed_prompt_s2_v2) k.packed_prompt_v2[wi - 1] else k.packed_prompt[wi - 1];
+            try cuda.launch.launch(f, .{ .grid = .{ .x = row_blocks, .y = cols, .z = @intCast(sk) }, .block = .{ .x = 256 }, .shared = sharedBytesStages(w.bits, bm, 2), .pdl = k.pdl }, s, &a);
+        } else { // packed prompts (default) take the 128-row bucket's 3-stage blocks; decode windows take the row buckets at split-K
             const f = if (wi == 0) k.by_rows[i] else k.packed_rows[wi - 1][i];
             try cuda.launch.launch(f, .{ .grid = .{ .x = cols, .y = row_blocks, .z = @intCast(sk) }, .block = .{ .x = if (bm <= 32) 128 else 256 }, .shared = sharedBytes(w.bits, bm), .pdl = k.pdl }, s, &a);
         }

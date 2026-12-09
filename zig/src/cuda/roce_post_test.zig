@@ -20,7 +20,12 @@ const Seen = struct {
         grid = gx;
         block = bx;
         args = @splat(0);
-        for (0..@as(usize, if (f == 2) 20 else 14)) |i| {
+        const argc: usize = switch (f) {
+            2 => 20,
+            5 => 15, // roce_gather_strided
+            else => 14,
+        };
+        for (0..argc) |i| {
             const p = argv.?[i].?;
             args[i] = if (i == 2 or i == 3 or (i >= 10 and i <= 13) or i >= 18)
                 @as(*align(1) const u32, @ptrCast(p)).*
@@ -36,6 +41,7 @@ fn gather(d: *Driver) Gather {
     g.f = .{ .d = d, .handle = @ptrFromInt(1) };
     g.post_fn = .{ .d = d, .handle = @ptrFromInt(2) };
     g.sum_f32_fn = .{ .d = d, .handle = @ptrFromInt(3) };
+    g.strided_fn = .{ .d = d, .handle = @ptrFromInt(5) };
     g.region_dev = 0x100000;
     g.layout = Layout.of(65536, 2);
     g.counters = .{ .d = d, .ptr = 0x20000, .len = 256 };
@@ -122,4 +128,63 @@ test "RoCE sumF32: in-place launch reuses the fourteen gather arguments and fall
     g.sum_f32_fn = null;
     try t.expect(!try g.sumF32(s.handle, 0x70000, 32768)); // missing kernel
     try t.expectEqual(@as(usize, 1), Seen.calls);
+}
+
+test "GLM gather post: striped gather accepts 4096x4096x4 at default 4 MiB cap (16 shards) and raised 64 MiB cap (1 shard)" {
+    const bytes: usize = 4096 * 4096 * 4;
+    const default_cap: usize = 4096 << 10;
+    try t.expectEqual(post.Shards{ .count = 16, .cap = default_cap }, post.shards(bytes, default_cap));
+    try t.expectEqual(post.Shards{ .count = 1, .cap = bytes }, post.shards(bytes, bytes));
+    try t.expectEqual(post.Shards{ .count = 0, .cap = 0 }, post.shards(bytes + 4, default_cap));
+
+    var d: Driver = .{ .lib = undefined, .api = undefined, .func_name = null };
+    d.api.cuLaunchKernel = Seen.launch;
+    var g = gather(&d);
+    g.max_bytes = default_cap;
+    g.layout = Layout.of(default_cap, 2);
+    try t.expect(!g.fits(bytes));
+    try t.expect(g.fitsStriped(bytes));
+    const saved = g.strided_fn;
+    g.strided_fn = null;
+    try t.expect(!g.fitsStriped(bytes));
+    g.strided_fn = saved;
+
+    const s: Stream = .{ .d = &d, .handle = null };
+    const recv_base: u64 = 0x1000_0000;
+    const send_base: u64 = recv_base + bytes;
+    Seen.calls = 0;
+    try g.gatherStriped(s.handle, send_base, recv_base, bytes);
+    try t.expectEqual(@as(usize, 16), Seen.calls);
+    try t.expectEqual(@as(u64, 16), g.gathers);
+    try t.expectEqual(@as(usize, 5), Seen.f);
+    try t.expectEqual(@as(u32, 8), Seen.grid);
+    try t.expectEqual(@as(u32, 512), Seen.block);
+    // Final shard (index 15): offsets, 262144 packs (4 MiB), and full rank stride (4194304 packs)
+    const last_off: u64 = 15 * default_cap;
+    const want_last = [_]u64{ send_base + last_off, recv_base + last_off, default_cap / 16, 1, 0x100000 + g.layout.recv, 0x100000 + g.layout.flags, 0x100000 + g.layout.send, 0x100000 + g.layout.ctrl, g.layout.slot_bytes, 0x20000, 3, 100_000_000, 2, 2, bytes / 16 };
+    try t.expectEqualSlices(u64, &want_last, Seen.args[0..15]);
+
+    // Non-divisible size (5 MiB at 4 MiB cap): 2 shards, tail shard carries 1 MiB with 5 MiB rank stride
+    const uneven: usize = 5 * (1024 << 10);
+    Seen.calls = 0;
+    try g.gatherStriped(s.handle, send_base, recv_base, uneven);
+    try t.expectEqual(@as(usize, 2), Seen.calls);
+    try t.expectEqual(@as(u64, send_base + default_cap), Seen.args[0]);
+    try t.expectEqual(@as(u64, recv_base + default_cap), Seen.args[1]);
+    try t.expectEqual(@as(u64, (1024 << 10) / 16), Seen.args[2]);
+    try t.expectEqual(@as(u64, uneven / 16), Seen.args[14]);
+
+    // Raised cap (TF_ROCE_MAX_KB=65536): single-shot roce_gather (14 args, 1 shard)
+    g.max_bytes = bytes;
+    g.layout = Layout.of(bytes, 2);
+    try t.expect(g.fits(bytes));
+    try t.expect(g.fitsStriped(bytes));
+    Seen.calls = 0;
+    try g.gatherStriped(s.handle, send_base, recv_base, bytes);
+    try t.expectEqual(@as(usize, 1), Seen.calls);
+    try t.expectEqual(@as(usize, 1), Seen.f);
+    try t.expectEqual(@as(u64, send_base), Seen.args[0]);
+    try t.expectEqual(@as(u64, recv_base), Seen.args[1]);
+    try t.expectEqual(@as(u64, bytes / 16), Seen.args[2]);
+    try t.expectEqual(@as(u32, 8), Seen.grid);
 }

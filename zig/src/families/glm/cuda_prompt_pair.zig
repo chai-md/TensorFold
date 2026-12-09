@@ -3,6 +3,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const fw = @import("cuda_forward.zig");
 const weights = @import("cuda_weights.zig");
+const dflash = @import("dflash.zig");
 const snapshots = @import("cuda_snapshots.zig");
 const engine = @import("cuda_engine.zig");
 const Engine = engine.Engine;
@@ -58,12 +59,25 @@ pub fn piecesOf(e: *const Engine, b: *const fw.Buffers) ?*const fw.Pieces {
     return if (b == &p.bp) &p.pieces else null;
 }
 
-/// Rank 0's choice for the step at `start` (the others take the ids it sends); not with a drafter, prompt rows or prof.
+/// Whether TF_GLM_PAIR_DRAFTER=1 is active on this engine (default off until verified).
+pub fn pairDrafterOn(e: *const Engine) bool {
+    return e.settings.pair_drafter;
+}
+
+/// Whether a drafter-enabled engine may pair the step at `start` of a `len`-id prompt: flag on and ends before the last window.
+pub fn drafterPairAllowed(on: bool, start: usize, len: usize) bool {
+    return on and start + 2 * fw.prefill_rows <= len -| @as(usize, @intCast(dflash.WIN));
+}
+
+/// Rank 0's choice for the step at `start` (the others take the ids it sends); not with prompt rows or prof. With a
+/// drafter, only when TF_GLM_PAIR_DRAFTER=1 and the step ends before the last window (so neither chunk taps).
 pub fn pairedAt(e: *const Engine, start: usize, len: usize, from: ?engine.Resume, marks: ?engine.Marks) bool {
-    if (e.pair == null or !e.settings.pair or e.drafter != null or e.prompt_logprobs != null or e.prompt_profs[3] != null) return false;
+    if (e.pair == null or !e.settings.pair or e.prompt_logprobs != null or e.prompt_profs[3] != null) return false;
     if (e.cur.cuts.items.len > 0) return false; // a paired step would step over a request start
     if (e.pieces.count == 1 and !e.settings.split) return false; // run takes such a chunk whole
     if (!takesTwo(start, len, e.share.world, if (marks) |m| m.at else &.{})) return false;
+    // a step that reaches into the last window taps, and pairBody takes no taps: run those alone
+    if (e.drafter != null and !drafterPairAllowed(pairDrafterOn(e), start, len)) return false;
     // a resumed step restores its kept state, and the rings' base, after this choice
     const base = if (from) |r| (e.snaps.get(r.id) orelse return false).bases[0] else e.cur.st.base;
     return ringsAgree(base, e.cur.st.ring_rows, start, @min(len - start - fw.prefill_rows, fw.prefill_rows));
@@ -75,7 +89,8 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: 
     if (len <= start + ra) return error.BadChunk;
     const rb: usize = @min(len - start - ra, fw.prefill_rows);
     const pair = if (e.pair) |*p| p else return error.BadChunk;
-    if (rb < e.share.world or part.len != @min(len - start, ra + rb + 1) or e.drafter != null or e.prompt_logprobs != null) return error.BadChunk;
+    if (rb < e.share.world or part.len != @min(len - start, ra + rb + 1) or e.prompt_logprobs != null) return error.BadChunk;
+    if (e.drafter != null and !drafterPairAllowed(pairDrafterOn(e), start, len)) return error.BadChunk; // pairedAt's tap rule
     if (!ringsAgree(e.cur.st.base, e.cur.st.ring_rows, start, rb)) return error.BadChunk; // pairedAt's rule, every rank
     if (marks) |m| if (start > 0 and std.mem.indexOfScalar(u32, m.at, @intCast(start)) != null) m.call(m.ctx, @intCast(start));
     e.gate(cancel) catch |err| {
@@ -90,6 +105,10 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: 
     fb.prof = null;
     fa.index_split = split; // the step's choice (TF_GLM_INDEX_SPLIT) for both chunks
     fb.index_split = split;
+    // pairedAt's rule holds for every rank: the step ends before the last window, so neither chunk taps, and
+    // pairBody (which takes no taps) accepts both. Without this the drafter's taps would be set by the view.
+    fa.taps = null;
+    fb.taps = null;
     const st = &e.cur.st;
     try st.ready(e.stream, ra + rb); // one rebase for both chunks, at a as a chunk at a time, before b's view copies it
     var sb = st.*;
@@ -122,9 +141,20 @@ pub fn prefill(e: *Engine, part: []const u32, start: usize, len: usize, cancel: 
 
 /// decode._absorb_rows of a chunk: the MTP head over its next ids `nxt` on its final-norm rows `hidden`.
 fn mtpRows(e: *Engine, f: *fw.Forward, nxt: []const i32, hidden: u64) !void {
-    if (!e.mtp or nxt.len == 0) return;
+    if (!e.mtp or e.drafter != null or nxt.len == 0) return;
     try f.mtpMode(nxt, &.{hidden}, false);
     try e.cur.st.setMtpLen(e.stream, e.cur.st.mtp_len + nxt.len);
+}
+
+test "drafter paired prefill: gated off by default, and only allowed before the last dflash.WIN rows" {
+    const C = fw.prefill_rows;
+    const W: usize = @intCast(dflash.WIN);
+    try std.testing.expect(!drafterPairAllowed(false, 0, 4 * C + W));
+    try std.testing.expect(drafterPairAllowed(true, 0, 2 * C + W)); // ends right at len - WIN
+    try std.testing.expect(!drafterPairAllowed(true, 0, 2 * C + W - 1)); // last row enters the tap window
+    try std.testing.expect(drafterPairAllowed(true, C, 3 * C + W));
+    try std.testing.expect(!drafterPairAllowed(true, C, 3 * C + W - 1));
+    try std.testing.expect(!drafterPairAllowed(true, 0, W)); // saturating sub at short prompts
 }
 
 test "a prompt step takes the next chunk when it holds min_rows or more and no kept state starts there" {

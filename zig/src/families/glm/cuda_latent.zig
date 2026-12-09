@@ -12,6 +12,9 @@ pub const heads_tile = 16;
 pub const heads_tile_wide = 32;
 pub const prompt_rows = 64;
 pub const prompt_rb = 64;
+/// The chunk kernels' block: mla.cuh's CHUNK_THREADS must equal it (its FP8 tile split counts on 256, and the BF16
+/// path's warp map reads 8 warps).
+pub const chunk_threads = 256;
 
 /// latent.head_block: a rank's 32 heads a program in prompt chunks (each key read once), 16 in decode windows.
 pub fn headBlock(rows: usize) usize {
@@ -58,6 +61,7 @@ pub fn absorbQ(set: glue.Set, stream: cuda.Stream, q: u64, wk: u64, out: u64, ro
         return (try roped(set)).absorbQ(stream, q, d + rd, wk, out, lw + rd, rows, heads, d, lw);
     }
     if (d != 256 or lw != 512) return error.LatentShape;
+    if (mmaRows(set, rows, .{ q, wk, out }, heads, lw, d)) return headsMma(set.glue.latent_mma_kn, glue.latent_mma_smem[0], stream, q, heads * d, wk, out, heads * lw, rows, heads, lw, d);
     try rowBlocks(set.glue.absorb_q, stream, q, wk, out, rows, heads, lw / 32);
 }
 
@@ -68,6 +72,25 @@ pub const RopeRows = cuda.mla.RopeRows;
 pub fn rope(set: glue.Set, stream: cuda.Stream, v: RopeRows, rows: usize, heads: usize, pos: u64, inv: u64) !void {
     if (inv == 0) return error.NoRopeFreqs;
     try (try roped(set)).rope(stream, v, rows, heads, pos, inv, 1);
+}
+
+/// Prompt pass of at least `prompt_rows` (64) rows, 16-byte aligned, with whole 128x32 MMA tiles: opt-in tensor-core
+/// GEMM (TF_GLM_ABSORB_MMA=1, off by default). Sums run in mma.m16n8k16 order rather than the SIMT kernels' sequential
+/// FMA + XOR-butterfly tree, so FP32 rounding differs (NLL-equivalent fallback, not bitwise identical to SIMT).
+fn mmaRows(set: glue.Set, rows: usize, ptrs: [3]u64, heads: usize, n: usize, k: usize) bool {
+    if (!set.prompt or !set.absorb_mma or rows < prompt_rows) return false;
+    if (n % 128 != 0 or k % 32 != 0) return false;
+    if ((heads * n) % 8 != 0 or (heads * k) % 8 != 0) return false;
+    for (ptrs) |p| if (p % 16 != 0) return false;
+    return true;
+}
+
+/// Head h's out [rows][n] at +h*n = x [rows][k] at +h*k by w [heads][k][n]: 128x128 tiles, a z a head.
+fn headsMma(f: cuda.Function, smem: u32, stream: cuda.Stream, x: u64, xr: usize, w: u64, out: u64, orow: usize, rows: usize, heads: usize, n: usize, k: usize) !void {
+    if (n % 128 != 0 or k % 32 != 0 or xr % 8 != 0 or orow % 8 != 0) return error.LatentShape;
+    var a: cuda.Args = .{};
+    inline for (.{ x, @as(i64, @intCast(xr)), w, out, @as(i64, @intCast(orow)), @as(i64, @intCast(rows)), @as(c_int, @intCast(n)), @as(c_int, @intCast(k)) }) |v| a.add(v);
+    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(n / 128), .y = cdiv(rows, 128), .z = @intCast(heads) }, .block = .{ .x = 256 }, .shared = smem }, stream, &a);
 }
 
 /// The absorb and expand launches: rows in one block in decode windows, prompt_rb a block in prompt chunks.
@@ -81,6 +104,7 @@ fn rowBlocks(f: cuda.Function, stream: cuda.Stream, in: u64, w: u64, out: u64, r
 /// latent.expand_v (BF16 kv_b): out [rows][heads][dv] bf16 = o_lat [rows][heads][lw] . wv [heads][dv][lw].
 pub fn expandV(set: glue.Set, stream: cuda.Stream, ol: u64, wv: u64, out: u64, rows: usize, heads: usize, dv: usize, lw: usize) !void {
     if (dv != 256 or lw != 512) return error.LatentShape;
+    if (mmaRows(set, rows, .{ ol, wv, out }, heads, dv, lw)) return headsMma(set.glue.latent_mma_nk, glue.latent_mma_smem[1], stream, ol, heads * lw, wv, out, heads * dv, rows, heads, dv, lw);
     try rowBlocks(set.glue.expand_v, stream, ol, wv, out, rows, heads, dv / 16);
 }
 
@@ -92,16 +116,23 @@ pub fn cacheBytes(capacity: usize, lw: usize, kv8: bool) !usize {
 }
 
 /// On pages: the stream's table (i32 page ids) and the step from page to page in bytes and latent rows; 0: in order.
-pub const Table = struct { pt: u64 = 0, ps: u64 = 0, page_rows: u64 = 0 };
+/// `logical`: the sparse token lists stay positions (an E4M3 cache, whose chunks take each key through `pt`, its codes
+/// and scales being different units); otherwise tf_glm_dsa_tokens writes each token's BF16 row on the pages.
+pub const Table = struct { pt: u64 = 0, ps: u64 = 0, page_rows: u64 = 0, logical: bool = false };
 
-/// BF16 rows through `t`, or E4M3 rows and their scales (scales nonzero), which take no pages.
+/// BF16 rows through `t`, or E4M3 rows and their scales (scales nonzero): in order, or on pages through `t`, where
+/// `cache` and `scales` are this cache's codes and scales in page 0 and pages lie `t.ps` bytes apart.
 pub fn latentWriteFormat(set: glue.Set, stream: cuda.Stream, lat: u64, lat_stride: usize, cache: u64, scales: u64, t: Table, pos: u64, rows: usize, lw: usize) !void {
     if (scales == 0) return latentWrite(set, stream, lat, lat_stride, cache, t, pos, rows, lw);
     if (lw != 512) return error.LatentShape;
-    if (t.pt != 0) return error.Fp8OnPages;
     var a: cuda.Args = .{};
     inline for (.{ lat, @as(i64, @intCast(lat_stride)), cache, scales, pos }) |v| a.add(v);
-    try cuda_pdl.launch(set.glue.lat_write_fp8, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 512 } }, stream, &a);
+    if (t.pt != 0) {
+        a.add(t.pt);
+        a.add(@as(i64, @intCast(t.ps)));
+    }
+    const f = if (t.pt != 0) set.glue.lat_write_fp8_paged else set.glue.lat_write_fp8;
+    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 512 } }, stream, &a);
 }
 
 /// latent.latent_write: rows of `lat` (stride `lat_stride`) into slots pos .. pos + rows - 1 (pos an i32 on device).
@@ -112,7 +143,7 @@ pub fn latentWrite(set: glue.Set, stream: cuda.Stream, lat: u64, lat_stride: usi
 }
 
 /// The chunk partials of one attention call: po fp32 [nch][rows][heads][512], pm and pl fp32 [nch][rows][heads].
-pub const Partials = struct { po: u64, pm: u64, pl: u64 };
+pub const Partials = struct { po: u64, pm: u64, pl: u64, rows: usize = 0 }; // rows: the region's capacity
 
 /// latent.attention: causal qa over the cache in `nch` 512-key chunks into out bf16; `dummy`: the merge's count i32.
 pub fn attention(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, t: Table, pos: u64, p: Partials, out: u64, dummy: u64, rows: usize, heads: usize, lw: usize, nch: usize, scale: f32, hb: usize) !void {
@@ -120,36 +151,42 @@ pub fn attention(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, t: Tab
 }
 
 pub fn attentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, p: Partials, out: u64, dummy: u64, rows: usize, heads: usize, lw: usize, nch: usize, scale: f32, hb: usize) !void {
+    if (fusesDense(set, lw)) return fusedDense(set, stream, qa, cache, scales, t, pos, out, rows, heads, lw, nch, scale, hb);
     try chunks(set, stream, qa, cache, scales, t, pos, 0, 0, p, rows, heads, lw, nch, 0, scale, hb, false);
     try merge(set, stream, p, out, dummy, rows, heads, lw, nch, false);
 }
 
 /// latent._dense_chunks (keys through pos + r) and _sparse_chunks (row r's `counts` of `tokens`); `lw` 512 or 576.
+/// BF16 takes the table always (pt 0: in order); E4M3 on pages its _paged kernels, the window's arguments then the table.
 fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, tokens: u64, counts: u64, p: Partials, rows: usize, heads: usize, lw: usize, nch: usize, w: usize, scale: f32, hb: usize, sparse: bool) !void {
     const rope_cols = try ropeOf(lw);
-    if (scales != 0 and t.pt != 0) return error.Fp8OnPages;
+    if (p.po == 0 or (p.rows != 0 and nch * rows > p.rows)) return error.PartialsOverflow;
     if (rope_cols != 0) {
         if (scales != 0) return error.LatentShape; // the E4M3 cache holds the latent alone
         if (hb != heads_tile) return error.HeadBlock;
         const on: cuda.mla.On = .{ .pt = t.pt, .ps = t.ps, .tokens = tokens, .counts = counts, .w = w, .sparse = sparse };
         return (try roped(set)).chunksOn(stream, qa, cache, pos, on, .{ .po = p.po, .pm = p.pm, .pl = p.pl }, rows, heads, nch, scale);
     }
+    const kv8 = scales != 0;
+    const paged8 = kv8 and t.pt != 0;
+    // a paged sparse list's units are the kernel's: positions for E4M3 (Table.logical), the BF16 rows otherwise
+    if (sparse and t.pt != 0 and t.logical != paged8) return error.TokenUnits;
     const f = switch (hb) {
-        heads_tile => if (scales == 0) set.glue.chunks_16 else set.glue.chunks_16_fp8,
-        heads_tile_wide => if (scales == 0) set.glue.chunks_32 else set.glue.chunks_32_fp8,
+        heads_tile => if (!kv8) set.glue.chunks_16 else if (paged8) set.glue.chunks_16_fp8_paged else set.glue.chunks_16_fp8,
+        heads_tile_wide => if (!kv8) set.glue.chunks_32 else if (paged8) set.glue.chunks_32_fp8_paged else set.glue.chunks_32_fp8,
         else => return error.HeadBlock,
     };
     var a: cuda.Args = .{};
     a.add(qa);
     a.add(cache);
-    if (scales != 0) a.add(scales);
+    if (kv8) a.add(scales);
     inline for (.{ pos, tokens, counts, p.po, p.pm, p.pl, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, @intCast(w)), scale, @as(c_int, @intFromBool(sparse)) }) |v| a.add(v);
-    if (scales == 0) {
+    if (!kv8 or paged8) {
         a.add(t.pt);
         a.add(@as(i64, @intCast(t.ps)));
     }
     const shared = if (hb == heads_tile_wide) glue.chunksSmem(heads_tile_wide) else glue.chunksSmem(heads_tile);
-    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(heads, hb), .z = @intCast(nch) }, .block = .{ .x = 256 }, .shared = shared }, stream, &a);
+    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(heads, hb), .z = @intCast(nch) }, .block = .{ .x = chunk_threads }, .shared = shared }, stream, &a);
 }
 
 /// latent.sparse_attention: rows with counts > 0 over their selected tokens (i32 [rows][w]); others left alone.
@@ -159,8 +196,70 @@ pub fn sparseAttention(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, 
 
 pub fn sparseAttentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, tokens: u64, counts: u64, w: usize, p: Partials, out: u64, rows: usize, heads: usize, lw: usize, scale: f32) !void {
     const nch = chunksFor(w);
+    if (fuses(set, p, nch, rows, lw)) return fused(set, stream, qa, cache, scales, t, tokens, counts, w, out, rows, heads, lw, nch, scale, headBlockFor(rows, lw));
     try chunks(set, stream, qa, cache, scales, t, 0, tokens, counts, p, rows, heads, lw, nch, w, scale, headBlockFor(rows, lw), true);
     try merge(set, stream, p, out, counts, rows, heads, lw, nch, true);
+}
+
+/// Whether a sparse call of `rows` rows over `nch` chunks merges in the kernel: opt-in (TF_GLM_MLA_FUSED=1) for
+/// lw=512 (rope=0) prompt passes whose partials would not fit `p` (or always when TF_GLM_MLA_DENSE_FUSED=1 omits partials).
+pub fn fuses(set: glue.Set, p: Partials, nch: usize, rows: usize, lw: usize) bool {
+    if (!set.mla_fused or !set.prompt or lw != latent_width) return false;
+    if (set.mla_dense_fused) return true;
+    return p.rows != 0 and nch * rows > p.rows;
+}
+
+/// Whether a dense prompt attention call merges in the kernel (TF_GLM_MLA_DENSE_FUSED=1 with TF_GLM_MLA_FUSED=1, lw=512).
+pub fn fusesDense(set: glue.Set, lw: usize) bool {
+    return set.mla_dense_fused and set.mla_fused and set.prompt and lw == latent_width;
+}
+
+/// The dense fused launch: one block a (row, HB heads), `nch` causal chunks merged in-kernel, no partials.
+/// On pages each dense 512-key chunk is one page; E4M3 on pages routes to the _fp8_paged_dense_fused kernels.
+fn fusedDense(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, out: u64, rows: usize, heads: usize, lw: usize, nch: usize, scale: f32, hb: usize) !void {
+    if (lw != latent_width) return error.LatentShape;
+    const kv8 = scales != 0;
+    const paged8 = kv8 and t.pt != 0;
+    const f = switch (hb) {
+        heads_tile => if (!kv8) set.glue.chunks_16_dense_fused else if (paged8) set.glue.chunks_16_fp8_paged_dense_fused else set.glue.chunks_16_fp8_dense_fused,
+        heads_tile_wide => if (!kv8) set.glue.chunks_32_dense_fused else if (paged8) set.glue.chunks_32_fp8_paged_dense_fused else set.glue.chunks_32_fp8_dense_fused,
+        else => return error.HeadBlock,
+    };
+    var a: cuda.Args = .{};
+    a.add(qa);
+    a.add(cache);
+    if (kv8) a.add(scales);
+    inline for (.{ pos, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), scale, @as(c_int, @intCast(nch)) }) |v| a.add(v);
+    if (!kv8 or paged8) {
+        a.add(t.pt);
+        a.add(@as(i64, @intCast(t.ps)));
+    }
+    const shared = if (hb == heads_tile_wide) glue.chunksSmem(heads_tile_wide) else glue.chunksSmem(heads_tile);
+    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(heads, hb) }, .block = .{ .x = chunk_threads }, .shared = shared }, stream, &a);
+}
+
+/// The fused launch: one block a (row, HB heads), `nch` chunks a block, out bf16 as merge writes it, no partials.
+fn fused(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, tokens: u64, counts: u64, w: usize, out: u64, rows: usize, heads: usize, lw: usize, nch: usize, scale: f32, hb: usize) !void {
+    if (lw != latent_width) return error.LatentShape;
+    const kv8 = scales != 0;
+    const paged8 = kv8 and t.pt != 0;
+    if (t.pt != 0 and t.logical != paged8) return error.TokenUnits;
+    const f = switch (hb) {
+        heads_tile => if (!kv8) set.glue.chunks_16_fused else if (paged8) set.glue.chunks_16_fp8_paged_fused else set.glue.chunks_16_fp8_fused,
+        heads_tile_wide => if (!kv8) set.glue.chunks_32_fused else if (paged8) set.glue.chunks_32_fp8_paged_fused else set.glue.chunks_32_fp8_fused,
+        else => return error.HeadBlock,
+    };
+    var a: cuda.Args = .{};
+    a.add(qa);
+    a.add(cache);
+    if (kv8) a.add(scales);
+    inline for (.{ tokens, counts, out, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, @intCast(w)), scale, @as(c_int, @intCast(nch)) }) |v| a.add(v);
+    if (!kv8 or paged8) {
+        a.add(t.pt);
+        a.add(@as(i64, @intCast(t.ps)));
+    }
+    const shared = if (hb == heads_tile_wide) glue.chunksSmem(heads_tile_wide) else glue.chunksSmem(heads_tile);
+    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows), .y = cdiv(heads, hb) }, .block = .{ .x = chunk_threads }, .shared = shared }, stream, &a);
 }
 
 /// The partials and out hold the latent alone (the roped columns score, the values are the latent's).

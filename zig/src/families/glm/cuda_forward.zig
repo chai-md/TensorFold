@@ -50,6 +50,10 @@ pub const Modules = struct {
     dsel: bool, // TF_GLM_DSEL (default on): a decode window's DSA select on many CTAs (cuda_sparse.decodeSelect)
     dscore: ?index_mod.Kernels, // TF_GLM_DSCORES (default on): a decode window's index scores on glm_index_scores
     moe_direct: bool, // TF_GLM_MOE_DIRECT (default off): a decode window's EXL3 MoE without row copies (cuda_moe.direct)
+    absorb_mma: bool = false, // TF_GLM_ABSORB_MMA=1: prompt MLA absorb_q/expand_v on tensor cores (default 0)
+    mla_fused: bool = false, // TF_GLM_MLA_FUSED=1: prompt sparse MLA fused chunk+merge for lw=512 (default 0)
+    mla_dense_fused: bool = false, // TF_GLM_MLA_DENSE_FUSED=1: prompt dense MLA fused chunk+merge for lw=512 (default 0)
+    exl3_prompt_tail: bool = false, // TF_GLM_EXL3_PROMPT_TAIL=1: EXL3 prompt MoE uses flat top_k picks + combine_tail (default 0)
     tiled: bool = false, // eligible bf16 linears are tiled; KDA inputs with uneven strides retain their row-major path
     packs: ?*const mm_mod.Packed = null, // the linears packed to 4, 6 or 8 bits (TF_GLM_DENSE_BITS, _HEAD_BITS)
     copy_rows: cuda.Function,
@@ -130,6 +134,10 @@ pub const Modules = struct {
         } else std.log.warn("TF_GLM_DSCORES=0: a decode window's index scores keep tf_glm_scores", .{});
         m.moe_direct = try @import("sys").environment.read(bool, "TF_GLM_MOE_DIRECT", false);
         if (m.moe_direct) std.log.info("TF_GLM_MOE_DIRECT=1: a decode window's EXL3 experts read flat picks, one slot sum", .{});
+        m.absorb_mma = false;
+        m.mla_fused = false;
+        m.mla_dense_fused = false;
+        m.exl3_prompt_tail = false;
         m.tiled = false;
         m.packs = null; // `m` starts undefined: the field default does not apply
         return m;
@@ -166,7 +174,7 @@ pub const Pieces = pieces_mod.Pieces;
 pub const Exchange = union(enum) {
     local,
     // collective: the boundary's gathers through it (the group's RoCE route once installed); side streams stay raw
-    nccl: struct { lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, collective: ?@import("tp").Collective = null, gather_post: ?*@import("cuda").roce.Gather = null },
+    nccl: struct { lib: *const cuda.nccl.Library, comm: cuda.nccl.Comm, collective: ?@import("tp").Collective = null, gather_post: ?*@import("cuda").roce.Gather = null, prefill_roce: ?*@import("cuda").roce.Gather = null },
 };
 
 /// One rank of the forward: its weights, its sequence's caches, the window's buffers.
@@ -212,7 +220,7 @@ pub const Forward = struct {
     }
 
     pub fn set(f: *const Forward) glue.Set {
-        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = f.ranks[0].b.prefill, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel, .dscore = if (f.m.dscore) |*x| x else null, .mla = if (f.m.mla) |*x| x else null, .tfq3 = if (f.m.tfq3) |*x| x else null, .tfq5 = if (f.m.tfq5) |*x| x else null, .tfq5_prefill = f.m.tfq5_prefill, .mul1 = if (f.m.mul1) |*r| r else null };
+        return .{ .glue = &f.m.glue, .index = if (f.m.index) |*x| x else null, .mm = if (f.m.tiled) &f.m.mm else null, .packs = f.m.packs, .prompt = f.ranks[0].b.prefill, .linear = .{ .lane = &f.m.lane }, .copy_rows = f.m.copy_rows, .dsel = f.m.dsel, .dscore = if (f.m.dscore) |*x| x else null, .mla = if (f.m.mla) |*x| x else null, .tfq3 = if (f.m.tfq3) |*x| x else null, .tfq5 = if (f.m.tfq5) |*x| x else null, .tfq5_prefill = f.m.tfq5_prefill, .mul1 = if (f.m.mul1) |*r| r else null, .absorb_mma = f.m.absorb_mma, .mla_fused = f.m.mla_fused, .mla_dense_fused = f.m.mla_dense_fused, .exl3_prompt_tail = f.m.exl3_prompt_tail };
     }
 
     /// The layer sums' boundary (cuda_boundary.zig): every rank's fp32 partial into every gathered buffer.
@@ -306,7 +314,7 @@ pub const Forward = struct {
     }
 
     pub fn moeKernels(f: *const Forward) moe.Kernels {
-        return .{ .set = f.set(), .experts = &f.m.experts, .exl3 = &f.m.exl3, .tfq3 = if (f.m.tfq3) |*x| x else null, .tfq5 = if (f.m.tfq5) |*x| x else null, .put_slot = f.m.put_slot, .prof = f.prof, .direct = f.m.moe_direct };
+        return .{ .set = f.set(), .experts = &f.m.experts, .exl3 = &f.m.exl3, .tfq3 = if (f.m.tfq3) |*x| x else null, .tfq5 = if (f.m.tfq5) |*x| x else null, .put_slot = f.m.put_slot, .prof = f.prof, .direct = f.m.moe_direct, .exl3_prompt_tail = f.m.exl3_prompt_tail };
     }
 
     pub const Site = enum { mixer, ffn };

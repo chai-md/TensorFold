@@ -46,12 +46,13 @@ __device__ __forceinline__ void fence_sys() { asm volatile("fence.sc.sys;" ::: "
 __device__ __forceinline__ void fence_gpu() { asm volatile("fence.sc.gpu;" ::: "memory"); }
 
 }  // namespace
-
 // MODE: 0 = gather, 1 = TP2 fused post, 2 = rank-order FP32 sum; recv and flags are indexed by peer.
-template<int MODE>
+// STRIDED: write each rank's shard at `rank_stride` packs instead of `packs` (a message striped over shards).
+template<int MODE, bool STRIDED>
 __device__ __forceinline__ void gather_body(
     const uint4* in, uint4* out, int packs, int rank, char* recv, char* flags, char* send,
-    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world, const __nv_bfloat16* x, __nv_bfloat16* xout, const float* post, const float* comb, int d, int hc) {
+    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world,
+    long long rank_stride, const __nv_bfloat16* x, __nv_bfloat16* xout, const float* post, const float* comb, int d, int hc) {
     const int tid = threadIdx.x;
     const int peers = world - 1;
     uint32_t* stage = counters + 2 + klass;
@@ -89,13 +90,15 @@ __device__ __forceinline__ void gather_body(
     __syncthreads();
     if (ld_relaxed_gpu(counters + K_POISON) == 0u) {  // 4. every shard in rank order: this one from in, each peer's from its slot
         if constexpr (MODE == 0) {
-            uint4* own_out = out + (long long)rank * packs;
+            const long long out_stride = STRIDED ? rank_stride : (long long)packs;
+            uint4* own_out = out + (long long)rank * out_stride;
+            const bool copy_own = !STRIDED or own_out != in;
             for (int i = at; i < packs; i += stride) {
-                own_out[i] = in[i];
+                if (copy_own) own_out[i] = in[i];
                 for (int p = 0; p < peers; ++p) {
                     const int r = p < rank ? p : p + 1;
                     const uint4* theirs = reinterpret_cast<const uint4*>(recv + ((long long)slot * peers + p) * slot_bytes);
-                    (out + (long long)r * packs)[i] = ld_relaxed_sys4(theirs + i);
+                    (out + (long long)r * out_stride)[i] = ld_relaxed_sys4(theirs + i);
                 }
             }
         } else if constexpr (MODE == 2) {
@@ -157,7 +160,15 @@ __device__ __forceinline__ void gather_body(
 extern "C" __global__ void __launch_bounds__(512) roce_gather(
     const uint4* in, uint4* out, int packs, int rank, char* recv, char* flags, char* send,
     uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
-    gather_body<0>(in, out, packs, rank, recv, flags, send, ctrl, slot_bytes, counters, klass, spin_limit, n_hca, world, nullptr, nullptr, nullptr, nullptr, 0, 0);
+    gather_body<0, false>(in, out, packs, rank, recv, flags, send, ctrl, slot_bytes, counters, klass, spin_limit, n_hca, world, 0, nullptr, nullptr, nullptr, nullptr, 0, 0);
+}
+
+// Multi-shard all-gather: writes each rank's shard at rank * rank_stride packs (for messages striped over max_bytes).
+extern "C" __global__ void __launch_bounds__(512) roce_gather_strided(
+    const uint4* in, uint4* out, int packs, int rank, char* recv, char* flags, char* send,
+    uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world,
+    long long rank_stride) {
+    gather_body<0, true>(in, out, packs, rank, recv, flags, send, ctrl, slot_bytes, counters, klass, spin_limit, n_hca, world, rank_stride, nullptr, nullptr, nullptr, nullptr, 0, 0);
 }
 
 // TP2 decode: identical rank sum and post arithmetic after the same stripe flags, without gathered copies.
@@ -165,12 +176,12 @@ extern "C" __global__ void __launch_bounds__(512) roce_gather_post(
     const uint4* in, uint4* out, int packs, int rank, char* recv, char* flags, char* send,
     uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world,
     const __nv_bfloat16* x, __nv_bfloat16* xout, const float* post, const float* comb, int d, int hc) {
-    gather_body<1>(in, out, packs, rank, recv, flags, send, ctrl, slot_bytes, counters, klass, spin_limit, n_hca, world, x, xout, post, comb, d, hc);
+    gather_body<1, false>(in, out, packs, rank, recv, flags, send, ctrl, slot_bytes, counters, klass, spin_limit, n_hca, world, 0, x, xout, post, comb, d, hc);
 }
 
 // In-place (or copy) deterministic rank-order FP32 all-reduce over the same RoCE ring.
 extern "C" __global__ void __launch_bounds__(512) roce_sum_f32(
     const uint4* in, uint4* out, int packs, int rank, char* recv, char* flags, char* send,
     uint32_t* ctrl, long long slot_bytes, uint32_t* counters, int klass, uint32_t spin_limit, int n_hca, int world) {
-    gather_body<2>(in, out, packs, rank, recv, flags, send, ctrl, slot_bytes, counters, klass, spin_limit, n_hca, world, nullptr, nullptr, nullptr, nullptr, 0, 0);
+    gather_body<2, false>(in, out, packs, rank, recv, flags, send, ctrl, slot_bytes, counters, klass, spin_limit, n_hca, world, 0, nullptr, nullptr, nullptr, nullptr, 0, 0);
 }

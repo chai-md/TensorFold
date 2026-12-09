@@ -63,12 +63,14 @@ pub fn sharing(split: bool, share: usize) !void {
     if (split and share > 0) return error.KvSplitShare;
 }
 
-/// TF_KV_PAGES keeps FP8 on whole windows; explicit pages with FP8 are refused on every rank.
+/// TF_KV_PAGES: auto pages from two ranks for either cache format. An E4M3 pool keeps its codes and its scales in
+/// each page (the paged lat_write/chunks kernels), so pages and windows cost the same arithmetic; a single rank
+/// keeps windows either way, since pages only pay when the pool is shared.
 pub fn paging(text: ?[]const u8, world: usize, kv8: bool) !bool {
     const v = text orelse "auto";
-    if (std.mem.eql(u8, v, "auto")) return world >= 2 and !kv8;
+    if (std.mem.eql(u8, v, "auto")) return world >= 2;
     if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "off")) return false;
-    if (kv8) return error.Fp8OnPages;
+    _ = kv8;
     return true;
 }
 

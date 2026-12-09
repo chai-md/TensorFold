@@ -83,6 +83,7 @@ const Rig = struct {
         var s = std.mem.zeroes(dsa.Scratch);
         s.tokens = 500;
         s.counts = 600;
+        s.partials = .{ .po = 0x1000, .pm = 0x2000, .pl = 0x3000 }; // the engine always supplies a region
         Rec.n = 0;
         try dsa.attend(k, .{ .d = &r.d, .handle = null }, r.l, c, s, 0, 3, 300, 2, 1, 3);
     }

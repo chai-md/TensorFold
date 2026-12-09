@@ -23,13 +23,16 @@ pub const Kernels = struct {
     replay_layers: cuda.Function,
     prep: cuda.Function,
     step: cuda.Function,
+    step_swapped: cuda.Function,
     out: cuda.Function,
     pdl: bool, // dependent launches (each entry opens with glm_pdl::enter()); the loader's caller opts in
+    swap_grid: bool, // TF_GLM_KDA_GRID=1: launch step_swapped with grid (parts, heads) for L2 residency
 
     pub fn load(m: cuda.Module) !Kernels {
         var k: Kernels = undefined;
-        inline for (.{ "chain", "replay", "replay_layers", "prep", "step", "out" }) |name| @field(k, name) = try m.function("tf_glm_kda_" ++ name);
+        inline for (.{ "chain", "replay", "replay_layers", "prep", "step", "step_swapped", "out" }) |name| @field(k, name) = try m.function("tf_glm_kda_" ++ name);
         k.pdl = false;
+        k.swap_grid = false;
         return k;
     }
 };
@@ -84,7 +87,13 @@ pub fn chain(ks: *const Kernels, stream: cuda.Stream, c: Chain, rows: usize, s: 
         b.add(@as(c_int, @intCast(rows)));
         b.add(w.y);
         b.add(s.state_out);
-        try cuda.launch.launch(ks.step, .{ .grid = .{ .x = @intCast(c.heads), .y = dv / 4 / 8 }, .block = .{ .x = 8 * 32 }, .pdl = pdl }, stream, &b);
+        const parts: u32 = dv / 4 / 8;
+        const step_fn = if (ks.swap_grid) ks.step_swapped else ks.step;
+        const step_grid: cuda.launch.Dim3 = if (ks.swap_grid)
+            .{ .x = parts, .y = @intCast(c.heads) }
+        else
+            .{ .x = @intCast(c.heads), .y = parts };
+        try cuda.launch.launch(step_fn, .{ .grid = step_grid, .block = .{ .x = 8 * 32 }, .pdl = pdl }, stream, &b);
         var o: cuda.Args = .{};
         o.add(h);
         o.add(w.y);

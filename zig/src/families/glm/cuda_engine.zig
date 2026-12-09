@@ -193,6 +193,27 @@ pub const Engine = struct {
             gpa.free(e.packs.bits);
         }
         e.m.mm.prompt_fixed_k = o.settings.prompt_fixed_k;
+        e.m.mm.packed_prompt_s2 = o.settings.mm_s2;
+        e.m.mm.packed_prompt_s2_v2 = o.settings.mm_s2_v2;
+        e.m.mm.packed_prompt_wide = o.settings.mm_64x128;
+        e.m.kda.swap_grid = o.settings.kda_grid;
+        if (o.settings.kda_grid and rank == 0) std.log.info("TF_GLM_KDA_GRID=1: KDA step_kernel launches grid (parts, heads) for L2 residency", .{});
+        e.m.mla_fused = o.settings.mla_fused;
+        e.m.mla_dense_fused = o.settings.mla_dense_fused;
+        e.m.absorb_mma = o.settings.absorb_mma;
+        if (o.settings.mla_fused and rank == 0) std.log.info("TF_GLM_MLA_FUSED=1: prompt sparse MLA fuses chunk+merge for lw=512 (dense-sized prefill partials)", .{});
+        e.m.exl3_prompt_tail = o.settings.exl3_prompt_tail;
+        if (o.settings.exl3_prompt_tail and rank == 0) std.log.info("TF_GLM_EXL3_PROMPT_TAIL=1: EXL3 prompt MoE uses flat top_k picks, 8-slot ey, skips put_slot and sums with combine_tail", .{});
+        if (o.settings.mm_64x128 and rank == 0) std.log.info("TF_GLM_MM_64X128=1: packed prompts use 3-stage BM=64 BN=128 glm_mm_64x128s3 kernels", .{}) else if (o.settings.mm_s2_v2 and rank == 0) std.log.info("TF_GLM_MM_S2_V2=1: packed prompts use 2-stage fast-decode glm_mm_128s2_v2 kernels", .{}) else if (o.settings.mm_s2 and rank == 0) std.log.info("TF_GLM_MM_S2=1: packed prompts use 2-stage glm_mm_128s2 kernels", .{});
+        e.m.exl3.prompt.exl3p = o.settings.exl3p;
+        e.m.exl3.prompt.exl3p_v2 = o.settings.exl3p_v2;
+        e.m.exl3.prompt.exl3p_w80 = o.settings.exl3p_w80;
+        e.m.exl3.prompt.exl3p_w128 = o.settings.exl3p_w128;
+        e.m.exl3.prompt.exl3p_fused_rot = o.settings.exl3p_fused_rot;
+        e.m.exl3.prompt.pdl = @import("cuda_pdl.zig").on();
+        e.m.exl3.prompt.stats = (try @import("sys").environment.read(bool, "TF_GLM_EXL3_STATS", false)) and rank == 0;
+        if (o.settings.exl3p_w128 and rank == 0) std.log.info("TF_GLM_EXL3P_W128=1: EXL3 prompt kernels use 128-member 8-warp 2-CTA/SM exl3p_w128 fast path (fused_rot={any}, pdl={any})", .{ o.settings.exl3p_fused_rot, e.m.exl3.prompt.pdl }) else if (o.settings.exl3p_w80 and rank == 0) std.log.info("TF_GLM_EXL3P_W80=1: EXL3 prompt kernels use 80-member 8-warp 2-CTA/SM exl3p_w80 fast path", .{}) else if (o.settings.exl3p_v2 and rank == 0) std.log.info("TF_GLM_EXL3P_V2=1: EXL3 prompt kernels use 128-member 16-warp exl3p_v2 fast path", .{}) else if (o.settings.exl3p and rank == 0) std.log.info("TF_GLM_EXL3P=1: EXL3 prompt kernels use the exl3p fast path", .{});
+        if (e.m.exl3.prompt.stats) std.log.info("TF_GLM_EXL3_STATS=1: logging per-step and cumulative EXL3 prompt item counts and estimated weight bytes on rank 0", .{});
         e.m.tiled = o.settings.tiled;
         if (o.settings.tiled) e.m.packs = &e.packs;
         if (held.count == 1 and o.settings.l2pf.want(try ctx.capability(), world)) e.l2pf = try l2pf_mod.L2pf.init(gpa, d, &e.w, o.settings.l2pf);
@@ -202,7 +223,15 @@ pub const Engine = struct {
             e.free(0);
             e.seqs.deinit(gpa);
         }
-        e.bp = if (joint_experts) try fw.Buffers.initPairExperts(d, &e.w, prompt_solo.bufferRows(o.settings.solo), o.capacity) else try fw.Buffers.init(d, &e.w, prompt_solo.bufferRows(o.settings.solo), true, o.capacity);
+        // The prompt buffers must be told the same options the kernels run with: a fused/aliased/tail prompt
+        // sizes its partials, scratch and `ey` differently, and an unwired buffer set silently disables them.
+        e.bp = try fw.Buffers.initPromptOptions(d, &e.w, prompt_solo.bufferRows(o.settings.solo), o.capacity, .{
+            .joint = joint_experts,
+            .mla_fused = o.settings.mla_fused,
+            .mla_dense_fused = o.settings.mla_dense_fused,
+            .buf_alias = o.settings.buf_alias,
+            .exl3_prompt_tail = o.settings.exl3_prompt_tail,
+        });
         errdefer e.bp.deinit();
         if (o.settings.solo and rank == 0) std.log.info("glm: prompt passes of {d} rows, {d} while another stream decodes", .{ fw.solo_rows, fw.prefill_rows });
         if (world > 1 and rank == 0) std.log.info("glm: a prompt chunk's exchanges in {d} row pieces", .{o.settings.pieces});
@@ -304,7 +333,7 @@ pub const Engine = struct {
 
     pub fn exchange(e: *const Engine) fw.Exchange {
         if (e.local.len > 0) return .local; // the held shares meet in this process
-        return .{ .nccl = .{ .lib = e.lib, .comm = e.comm, .collective = e.collective, .gather_post = if (e.group) |g| (if (e.settings.gather_post) g.fast else null) else null } };
+        return .{ .nccl = .{ .lib = e.lib, .comm = e.comm, .collective = e.collective, .gather_post = if (e.group) |g| (if (e.settings.gather_post) g.fast else null) else null, .prefill_roce = if (e.group) |g| (if (e.settings.prefill_roce) g.fast else null) else null } };
     }
 
     pub fn view(e: *Engine, b: *fw.Buffers, out: *[1]fw.Rank) fw.Forward {

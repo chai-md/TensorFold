@@ -43,6 +43,24 @@ extern "C" __global__ void __launch_bounds__(256)
                                  po, pm, pl, rows, heads, w, scale, sparse, nullptr, 0, scales);
 }
 
+// The E4M3 variants on KV pages: the stream's table `pt`, its pages `pstep` bytes apart (codes and scales in each).
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_16_fp8_paged(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales, const int* pos,
+                               const int* tok, const int* cnt, float* po, float* pm, float* pl, int64_t rows,
+                               int64_t heads, int64_t w, float scale, int sparse, const int* pt, int64_t pstep) {
+  glm_pdl::enter();
+  glm_attn::chunks_wide<16, true, 0, false, true>(qa, reinterpret_cast<const __nv_bfloat16*>(lc), pos, tok, cnt,
+                                                 po, pm, pl, rows, heads, w, scale, sparse, pt, pstep, scales);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_32_fp8_paged(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales, const int* pos,
+                               const int* tok, const int* cnt, float* po, float* pm, float* pl, int64_t rows,
+                               int64_t heads, int64_t w, float scale, int sparse, const int* pt, int64_t pstep) {
+  glm_pdl::enter();
+  glm_attn::chunks_wide<32, true, 0, false, true>(qa, reinterpret_cast<const __nv_bfloat16*>(lc), pos, tok, cnt,
+                                                 po, pm, pl, rows, heads, w, scale, sparse, pt, pstep, scales);
+}
+
 // latent._merge, block (row, head), 128 threads: chunks merged in order, o / l by div.full; skips sparse count-0 rows.
 extern "C" __global__ void __launch_bounds__(128)
     tf_glm_merge(const float* po, const float* pm, const float* pl, __nv_bfloat16* out, const int* cnt, int64_t rows,
@@ -158,4 +176,114 @@ extern "C" __global__ void __launch_bounds__(128)
         if (g == 0 && p < np) out[r * np + p] = p < npool ? s : -INFINITY;
       }
   }
+}
+
+// The fused form (TF_GLM_MLA_FUSED=1, lw=512 only): a block a (row, HB heads), the row's nch chunks in turn,
+// merged in the kernel; no partials.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_16_fused(const __nv_bfloat16* qa, const __nv_bfloat16* lc, const int* tok, const int* cnt,
+                           __nv_bfloat16* out, int64_t rows, int64_t heads, int64_t w, float scale, int nch,
+                           const int* pt, int64_t pstep) {
+  glm_pdl::enter();
+  glm_attn::chunks_fused<16, false, 0, false>(qa, lc, nullptr, tok, cnt, nullptr, nullptr, nullptr, rows, heads, w,
+                                              scale, 1, pt, pstep, nullptr, out, nch);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_32_fused(const __nv_bfloat16* qa, const __nv_bfloat16* lc, const int* tok, const int* cnt,
+                           __nv_bfloat16* out, int64_t rows, int64_t heads, int64_t w, float scale, int nch,
+                           const int* pt, int64_t pstep) {
+  glm_pdl::enter();
+  glm_attn::chunks_fused<32, false, 0, false>(qa, lc, nullptr, tok, cnt, nullptr, nullptr, nullptr, rows, heads, w,
+                                              scale, 1, pt, pstep, nullptr, out, nch);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_16_fp8_fused(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales, const int* tok,
+                               const int* cnt, __nv_bfloat16* out, int64_t rows, int64_t heads, int64_t w, float scale,
+                               int nch) {
+  glm_pdl::enter();
+  glm_attn::chunks_fused<16, true, 0, false>(qa, reinterpret_cast<const __nv_bfloat16*>(lc), nullptr, tok, cnt,
+                                             nullptr, nullptr, nullptr, rows, heads, w, scale, 1, nullptr, 0, scales,
+                                             out, nch);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_32_fp8_fused(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales, const int* tok,
+                               const int* cnt, __nv_bfloat16* out, int64_t rows, int64_t heads, int64_t w, float scale,
+                               int nch) {
+  glm_pdl::enter();
+  glm_attn::chunks_fused<32, true, 0, false>(qa, reinterpret_cast<const __nv_bfloat16*>(lc), nullptr, tok, cnt,
+                                             nullptr, nullptr, nullptr, rows, heads, w, scale, 1, nullptr, 0, scales,
+                                             out, nch);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_16_fp8_paged_fused(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
+                                     const int* tok, const int* cnt, __nv_bfloat16* out, int64_t rows, int64_t heads,
+                                     int64_t w, float scale, int nch, const int* pt, int64_t pstep) {
+  glm_pdl::enter();
+  glm_attn::chunks_fused<16, true, 0, true>(qa, reinterpret_cast<const __nv_bfloat16*>(lc), nullptr, tok, cnt,
+                                            nullptr, nullptr, nullptr, rows, heads, w, scale, 1, pt, pstep, scales,
+                                            out, nch);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_32_fp8_paged_fused(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
+                                     const int* tok, const int* cnt, __nv_bfloat16* out, int64_t rows, int64_t heads,
+                                     int64_t w, float scale, int nch, const int* pt, int64_t pstep) {
+  glm_pdl::enter();
+  glm_attn::chunks_fused<32, true, 0, true>(qa, reinterpret_cast<const __nv_bfloat16*>(lc), nullptr, tok, cnt,
+                                            nullptr, nullptr, nullptr, rows, heads, w, scale, 1, pt, pstep, scales,
+                                            out, nch);
+}
+
+// The dense fused form (TF_GLM_MLA_DENSE_FUSED=1 with TF_GLM_MLA_FUSED=1, lw=512 only): sparse=0 causal chunks
+// merged in the kernel without writing partials.
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_16_dense_fused(const __nv_bfloat16* qa, const __nv_bfloat16* lc, const int* pos,
+                                 __nv_bfloat16* out, int64_t rows, int64_t heads, float scale, int nch,
+                                 const int* pt, int64_t pstep) {
+  glm_pdl::enter();
+  glm_attn::chunks_fused<16, false, 0, false>(qa, lc, pos, nullptr, nullptr, nullptr, nullptr, nullptr, rows, heads,
+                                              0, scale, 0, pt, pstep, nullptr, out, nch);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_32_dense_fused(const __nv_bfloat16* qa, const __nv_bfloat16* lc, const int* pos,
+                                 __nv_bfloat16* out, int64_t rows, int64_t heads, float scale, int nch,
+                                 const int* pt, int64_t pstep) {
+  glm_pdl::enter();
+  glm_attn::chunks_fused<32, false, 0, false>(qa, lc, pos, nullptr, nullptr, nullptr, nullptr, nullptr, rows, heads,
+                                              0, scale, 0, pt, pstep, nullptr, out, nch);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_16_fp8_dense_fused(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
+                                     const int* pos, __nv_bfloat16* out, int64_t rows, int64_t heads, float scale,
+                                     int nch) {
+  glm_pdl::enter();
+  glm_attn::chunks_fused<16, true, 0, false>(qa, reinterpret_cast<const __nv_bfloat16*>(lc), pos, nullptr, nullptr,
+                                             nullptr, nullptr, nullptr, rows, heads, 0, scale, 0, nullptr, 0, scales,
+                                             out, nch);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_32_fp8_dense_fused(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
+                                     const int* pos, __nv_bfloat16* out, int64_t rows, int64_t heads, float scale,
+                                     int nch) {
+  glm_pdl::enter();
+  glm_attn::chunks_fused<32, true, 0, false>(qa, reinterpret_cast<const __nv_bfloat16*>(lc), pos, nullptr, nullptr,
+                                             nullptr, nullptr, nullptr, rows, heads, 0, scale, 0, nullptr, 0, scales,
+                                             out, nch);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_16_fp8_paged_dense_fused(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
+                                           const int* pos, __nv_bfloat16* out, int64_t rows, int64_t heads,
+                                           float scale, int nch, const int* pt, int64_t pstep) {
+  glm_pdl::enter();
+  glm_attn::chunks_fused<16, true, 0, true>(qa, reinterpret_cast<const __nv_bfloat16*>(lc), pos, nullptr, nullptr,
+                                            nullptr, nullptr, nullptr, rows, heads, 0, scale, 0, pt, pstep, scales,
+                                            out, nch);
+}
+extern "C" __global__ void __launch_bounds__(256)
+    tf_glm_chunks_32_fp8_paged_dense_fused(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales,
+                                           const int* pos, __nv_bfloat16* out, int64_t rows, int64_t heads,
+                                           float scale, int nch, const int* pt, int64_t pstep) {
+  glm_pdl::enter();
+  glm_attn::chunks_fused<32, true, 0, true>(qa, reinterpret_cast<const __nv_bfloat16*>(lc), pos, nullptr, nullptr,
+                                            nullptr, nullptr, nullptr, rows, heads, 0, scale, 0, pt, pstep, scales,
+                                            out, nch);
 }

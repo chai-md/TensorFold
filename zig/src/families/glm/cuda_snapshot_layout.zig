@@ -26,7 +26,7 @@ pub const Part = walk.Part;
 /// Latent caches a plan carries at most: full GLM-5.3's 78 DSA layers and its MTP layer (GLM-5.3-Flash: 12).
 pub const max_caches = 79;
 pub const Plan = struct {
-    parts: [5 * max_caches + 2]Part = undefined,
+    parts: [5 * max_caches + 3]Part = undefined,
     count: usize = 0,
     len: usize = 0,
     ids: []const u32 = &.{}, // a paged sequence's pages in row order
@@ -86,12 +86,13 @@ pub const Plan = struct {
     }
 
     fn rows(p: *Plan, st: *const State, c: *const Config, x: cache.Caches, j: usize, at: usize) !void {
-        const s = Shape.of(c, st.caches.len + 1);
+        const s = Shape.ofFormat(c, st.caches.len + 1, x.ls != 0, true);
         const latent = try std.math.mul(usize, at, s.row * @as(usize, if (x.ls == 0) 2 else 1));
         const ring = if (x.pk_rows == 0) 0 else try std.math.mul(usize, @min(at, st.ring_rows), st.ring_row); // shared: none
         const pooled = try std.math.mul(usize, @min(at / s.pool + 2, x.pk_rows), s.i_dim * 2);
-        try p.addCache(st, x, x.lc, latent, s.latentBytes(), x.ps);
-        if (x.ls != 0) try p.add(st, x.ls, try std.math.mul(usize, at, @sizeOf(f32)));
+        try p.addCache(st, x, x.lc, latent, s.codesBytes(), x.ps);
+        // E4M3 scales: beside the codes in the arena, or on pages a part's 512 after its codes
+        if (x.ls != 0) try p.addCache(st, x, x.ls, try std.math.mul(usize, at, @sizeOf(f32)), s.scaleBytes(), x.ps);
         try p.add(st, st.rings[2 * j], ring);
         try p.add(st, st.rings[2 * j + 1], ring);
         try p.addCache(st, x, x.pk, pooled, s.pkBytes(), if (x.pks != 0) x.pks else x.ps);

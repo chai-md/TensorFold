@@ -14,11 +14,16 @@ pub fn tableLen(capacity: usize) usize {
     return (capacity + state.page_rows - 1) / state.page_rows;
 }
 
+/// A page's bytes in this engine's cache format: an E4M3 pool's pages hold their codes and their scales.
+fn pageBytes(e: *const Engine) u64 {
+    return state.pageBytesFormat(&e.w, e.settings.kv8);
+}
+
 /// What a stream of engine `e` holds: its fixed part and table (and `extra`, its other buffers), 13,056 bytes a token.
 pub fn layout(gpa: std.mem.Allocator, e: *const Engine, extra: u64) !kv.Layout {
-    const fixed = try state.State.pagedBytes(gpa, &e.w, e.capacity, tableLen(e.capacity), e.settings.kv_split);
+    const fixed = try state.State.pagedBytesFormat(gpa, &e.w, e.capacity, tableLen(e.capacity), e.settings.kv_split, e.settings.kv8);
     // TF_GLM_KV_HOST: a page costs the device only its pooled keys (the pages themselves are in host memory)
-    const page = if (kv_host.onHost()) state.pkPageBytes(&e.w) else state.pageBytes(&e.w);
+    const page = if (kv_host.onHost()) state.pkPageBytes(&e.w) else pageBytes(e);
     const classes: u32 = if (e.settings.kv_split) @intCast(e.share.world) else 1; // TF_GLM_KV_SPLIT: an owner class a rank
     return .{ .fixed_bytes = fixed + extra, .token_bytes = page / state.page_rows, .page_tokens = state.page_rows, .snap_bytes = 0, .classes = classes };
 }
@@ -39,7 +44,7 @@ pub fn ownSequence(e: *Engine) !void {
     if (e.seqs.items[0] != null) return error.SlotTaken;
     const q = try e.gpa.create(types.Seq);
     errdefer e.gpa.destroy(q);
-    q.* = .{ .st = try fw.State.initPaged(e.gpa, e.d, &e.w, e.capacity, on(e, 0, 0)) };
+    q.* = .{ .st = try fw.State.initPagedFormat(e.gpa, e.d, &e.w, e.capacity, on(e, 0, 0), e.settings.kv8, true) };
     e.seqs.items[0] = q;
     e.cur = q;
     e.slot = 0;
@@ -47,7 +52,7 @@ pub fn ownSequence(e: *Engine) !void {
 
 /// A sequence's place on `n` pages at `base` (TF_GLM_KV_SPLIT: every pooled key first, then every latent row).
 fn on(e: *const Engine, base: u64, n: usize) state.Paged {
-    const at: state.Paged = .{ .kv = base, .pages = tableLen(e.capacity), .page_bytes = state.pageBytes(&e.w) };
+    const at: state.Paged = .{ .kv = base, .pages = tableLen(e.capacity), .page_bytes = pageBytes(e) };
     if (!e.settings.kv_split) return at;
     const pooled = state.pkPageBytes(&e.w);
     return .{ .kv = base + n * pooled, .pages = at.pages, .page_bytes = state.latentPageBytes(&e.w), .pk = base, .pk_page = pooled, .split = true };
@@ -80,7 +85,7 @@ pub const Pages = struct {
         }
         const p = try gpa.create(Pages);
         errdefer gpa.destroy(p);
-        const page = if (kv_host.onHost()) state.pageBytes(&e.w) else l.pageBytes();
+        const page = if (kv_host.onHost()) pageBytes(e) else l.pageBytes();
         p.* = .{ .gpa = gpa, .e = e, .layout = l, .page = page, .pool = try kv.Pool.initClasses(gpa, pages, page, l.classes), .arena = null, .leases = &.{}, .used = &.{}, .leader = leader, .poison = poisoned() };
         errdefer p.pool.deinit();
         const host = kv_host.onHost() and pages > 0;
@@ -125,7 +130,7 @@ pub const Pages = struct {
             if (q.* != null) return error.SlotTaken; // attach comes before any stream
             const s = try e.gpa.create(types.Seq);
             errdefer e.gpa.destroy(s);
-            s.* = .{ .st = try fw.State.initPaged(e.gpa, e.d, &e.w, e.capacity, at) };
+            s.* = .{ .st = try fw.State.initPagedFormat(e.gpa, e.d, &e.w, e.capacity, at, e.settings.kv8, true) };
             q.* = s;
             made += 1;
         }

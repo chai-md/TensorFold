@@ -53,11 +53,23 @@ pub const Kernels = struct {
     put_slot: cuda.Function,
     prof: ?*prof_mod.Prof = null,
     direct: bool = false, // TF_GLM_MOE_DIRECT=1 (opt-in): see `direct`
+    exl3_prompt_tail: bool = false, // TF_GLM_EXL3_PROMPT_TAIL=1 (opt-in): see `exl3PromptTail`
 };
 
 /// TF_GLM_MOE_DIRECT=1: a decode window's EXL3 experts on flat picks, their slot rows summed in place (no copies).
 fn direct(k: Kernels, l: Layer, rows: usize, prompt: bool) bool {
     return k.direct and !prompt and l.exl3 != null and l.top_k == exl3.top_k and rows <= exl3.chunk_rows;
+}
+
+/// TF_GLM_EXL3_PROMPT_TAIL=1: eligible EXL3 prompt MoE writes flat [rows][top_k] picks, routes top_k slots into
+/// [rows][top_k][dims] ey, skips put_slot, and sums with combine_tail (routed ey + separate shared sy).
+pub fn exl3PromptTail(k: Kernels, l: Layer, prompt: bool) bool {
+    if (!k.exl3_prompt_tail or !prompt) return false;
+    const w = l.exl3 orelse return false;
+    if (l.top_k != exl3.top_k) return false;
+    const d = l.routed.dims;
+    if (d % 256 != 0 or l.routed.width % 128 != 0) return false;
+    return cuda.exl3_experts.prompt.eligible(exl3.layer(w, l.count, d, l.routed.width, l.routed.limit));
 }
 
 /// forward.moe_block: out [rows][dims] fp32 partial; `prompt`: 64-pair items, the prompt kernels, bf16 slot rows.
@@ -81,12 +93,14 @@ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
     const slots = l.top_k + 1;
     const shared_id: i32 = @intCast(l.count);
     const flat = direct(k, l, rows, prompt);
-    try prepare(k, stream, l, s, x, x_stride, rows, s.pick, if (flat) s.x3.picks else null);
+    const tail = exl3PromptTail(k, l, prompt);
+    try prepare(k, stream, l, s, x, x_stride, rows, s.pick, if (flat or tail) s.x3.picks else null);
     const stamp = prof_mod.span(k.prof, stream, .experts);
     defer stamp.end();
     if (k.prof) |p| p.mark(stream, .router);
     defer if (k.prof) |p| p.mark(stream, .routed);
     if (flat) return exl3.runDirect(k.exl3, stream, l.exl3.?, s.x3, x, x_stride, rows, l.count, d, l.routed.width, l.routed.limit);
+    if (tail) return exl3.runPromptTail(k.exl3, k.experts, stream, l.exl3.?, s.x3, s.plan, x, x_stride, rows, l.count, d, l.routed.width, l.routed.limit, s.ey);
     if (l.exl3) |w| return exl3.run(k.exl3, k.experts, stream, w, s.x3, s.plan, x, x_stride, s.pick, slots, rows, l.count, d, l.routed.width, l.routed.limit, prompt, s.ey, s.eact);
     if (l.tfq5) |tl| {
         const tk = k.tfq5 orelse return error.FormatNotLoaded;
@@ -125,6 +139,7 @@ pub fn shared(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_s
         if (lo != 0) return error.BadWindow;
         return;
     }
+    if (exl3PromptTail(k, l, prompt)) return;
     var a: cuda.Args = .{};
     a.add(s.sy + lo * d * 4);
     a.add(s.ey + lo * slots * d * eb);
@@ -143,6 +158,10 @@ pub fn project(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_
 
 /// The already-filled slot rows, summed in slot order into out fp32 (any range, same bits).
 pub fn combine(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, lo: usize, hi: usize, prompt: bool, out: u64) !void {
+    if (exl3PromptTail(k, l, prompt)) {
+        const d = l.routed.dims;
+        return glue.combineTail(k.set, stream, s.ey + lo * l.top_k * d * 4, s.sy + lo * d * 4, s.wts + lo * (l.top_k + 1) * 4, out, hi - lo, d, l.top_k + 1);
+    }
     const bf16_slots = prompt and l.exl3 == null and l.tfq3 == null and l.tfq5 == null;
     const eb: usize = if (bf16_slots) 2 else 4;
     try glue.combine(k.set, stream, s.ey + lo * (l.top_k + 1) * l.routed.dims * eb, !bf16_slots, s.wts + lo * (l.top_k + 1) * 4, out, hi - lo, l.routed.dims, l.top_k + 1);
@@ -174,4 +193,43 @@ pub fn separate(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, rows: usi
 test {
     _ = @import("cuda_shared_schedule.zig");
     _ = @import("cuda_shared_side.zig");
+}
+
+test "TF_GLM_EXL3_PROMPT_TAIL gate: eligible EXL3 prompt only; decode, flag-off, NVFP4 and ineligible shapes stay off" {
+    const x3_ok: exl3.Experts = .{ .gt = 0, .ut = 0, .dt = 0, .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0, .k2 = 0, .uniform_gu = 8, .uniform_d = 8, .shx = true };
+    var x3_bad = x3_ok;
+    x3_bad.uniform_gu = 0;
+    x3_bad.uniform_d = 0;
+    const base_l: Layer = .{
+        .router = 0,
+        .bias = 0,
+        .routed = .{ .format = .nvfp4, .up = 0, .down = 0, .width = 1024, .dims = 4096, .experts = 288, .limit = 7 },
+        .exl3 = x3_ok,
+        .count = 288,
+        .shared_gu = .{ .bf16 = 0 },
+        .shared_down = .{ .bf16 = 0 },
+        .shared = 1024,
+        .top_k = 8,
+        .scale = 1,
+        .norm = true,
+    };
+    const k_off: Kernels = .{ .set = undefined, .experts = undefined, .exl3 = undefined, .put_slot = undefined, .exl3_prompt_tail = false };
+    var k_on = k_off;
+    k_on.exl3_prompt_tail = true;
+
+    try std.testing.expect(!exl3PromptTail(k_off, base_l, true));
+    try std.testing.expect(exl3PromptTail(k_on, base_l, true));
+    try std.testing.expect(!exl3PromptTail(k_on, base_l, false)); // decode untouched
+    var nv = base_l;
+    nv.exl3 = null;
+    try std.testing.expect(!exl3PromptTail(k_on, nv, true));
+    var bad_k = base_l;
+    bad_k.top_k = 6;
+    try std.testing.expect(!exl3PromptTail(k_on, bad_k, true));
+    var bad_x3 = base_l;
+    bad_x3.exl3 = x3_bad;
+    try std.testing.expect(!exl3PromptTail(k_on, bad_x3, true));
+    var bad_w = base_l;
+    bad_w.routed.width = 192;
+    try std.testing.expect(!exl3PromptTail(k_on, bad_w, true));
 }

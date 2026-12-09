@@ -27,6 +27,7 @@ pub fn resolve(f: *const Forward, rows: usize) !void {
         .nccl => |n| {
             const r = f.ranks[0];
             const mine = r.b.gathered + r.w.share.rank * bytes;
+            if (n.prefill_roce) |g| if (r.b.prefill and g.fitsStriped(bytes)) return g.gatherStriped(f.stream.handle, mine, r.b.gathered, bytes);
             if (n.collective) |coll| return coll.allGather(mine, r.b.gathered, rows * c.hidden, .f32, f.stream.handle) catch |e| return tp.group.underlying(coll, e);
             try n.lib.check(n.lib.api.ncclAllGather(mine, r.b.gathered, rows * c.hidden, .f32, n.comm, f.stream.handle), "ncclAllGather");
         },

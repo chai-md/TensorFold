@@ -12,11 +12,18 @@ pub const Shape = struct {
     pool: usize, // rows a pooled key sums: 4 on GLM-5.3-Flash
     keys: usize, // index key and gate rows a cache holds: a ring of index_ring, or maxInt for a whole sequence's
     shared: std.StaticBitSet(config.max_layers) = .empty, // caches whose layer keeps no index keys (full GLM-5.3's)
+    kv8: bool = false, // E4M3 latent rows (codes then fp32 scales) on each page part
 
     /// `caches` caches: the loaded layers' (full GLM-5.3: all DSA, cache j is layer j's), then the MTP layer's.
     pub fn of(c: anytype, caches: usize) Shape {
-        var s: Shape = .{ .caches = caches, .row = c.latentRow(), .i_dim = c.i_dim, .pool = c.kpool, .keys = @import("cuda_state.zig").index_ring };
-        if (c.dsa) for (0..caches -| 1) |j| if (c.shared.isSet(j)) s.shared.set(j);
+        return ofFormat(c, caches, false, true);
+    }
+
+    /// `of` with cache format (`kv8`: E4M3 codes + fp32 scales) and whether the trailing cache is the MTP head (`head`).
+    pub fn ofFormat(c: anytype, caches: usize, kv8: bool, head: bool) Shape {
+        var s: Shape = .{ .caches = caches, .row = c.latentRow(), .i_dim = c.i_dim, .pool = c.kpool, .keys = @import("cuda_state.zig").index_ring, .kv8 = kv8 };
+        const layers = if (head) caches -| 1 else caches;
+        if (c.dsa) for (0..layers) |j| if (c.shared.isSet(j)) s.shared.set(j);
         return s;
     }
 
@@ -32,9 +39,19 @@ pub const Shape = struct {
         return n;
     }
 
-    /// One cache's latent rows on a page, and their pooled keys.
+    /// One cache's latent code bytes on a page (BF16 rows, or E4M3 codes).
+    pub fn codesBytes(s: Shape) usize {
+        return page_rows * s.row * @as(usize, if (s.kv8) 1 else 2);
+    }
+
+    /// One cache's FP32 row scales on a page (E4M3 only; 0 for BF16).
+    pub fn scaleBytes(s: Shape) usize {
+        return if (s.kv8) page_rows * @sizeOf(f32) else 0;
+    }
+
+    /// One cache's latent rows on a page (codes and, in E4M3, scales), and their pooled keys.
     pub fn latentBytes(s: Shape) usize {
-        return page_rows * s.row * 2;
+        return s.codesBytes() + s.scaleBytes();
     }
 
     pub fn pkBytes(s: Shape) usize {

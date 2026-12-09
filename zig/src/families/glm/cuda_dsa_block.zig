@@ -202,7 +202,7 @@ pub fn attend(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, 
         if (c.pks != 0) if (kv_host.active) |*g| { // host rows: the visible ones, in order, into the slots
             dc = .{ .lc = try g.visible(k.ops, stream, c.lc, c.pt, t.page_rows, pos, rows, l.dense_limit + rows), .ik = c.ik, .ig = c.ig, .pk = c.pk, .pk_rows = c.pk_rows };
         };
-        try denseAttention(k, stream, l, dc, v, pos, dense_rows, nch, part_rows, scale, latent.headBlockFor(rows, l.row()));
+        try denseAttention(k, stream, l, dc, v, pos, host_pos, dense_rows, nch, part_rows, scale, latent.headBlockFor(rows, l.row()));
         stamp.end();
     }
     if (sparseRows(l, host_pos, rows)) {
@@ -274,7 +274,14 @@ fn attendLastRow(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratc
 }
 
 /// forward.dense_attention: latent.attention in `part_rows`-row blocks, each at its first row's position.
-fn denseAttention(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, pos: u64, rows: usize, nch: usize, part_rows: usize, scale: f32, hb: usize) !void {
+fn denseAttention(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, pos: u64, host_pos: usize, rows: usize, nch: usize, part_rows: usize, scale: f32, hb: usize) !void {
+    // A fused dense call merges in the kernel and reads no partials, so it runs the whole prompt in one
+    // launch instead of the part_rows loop the unfused path needs.
+    if (latent.fusesDense(k.set, l.row())) {
+        // The chunk count must cover the keys this call actually reads: host_pos + rows, not rows alone.
+        const dense_nch = @min(nch, latent.chunksFor(host_pos + rows));
+        return latent.attentionFormat(k.set, stream, s.qa, c.lc, c.ls, .{ .pt = c.pt, .ps = c.ps }, pos, s.partials, s.ol, s.dummy, rows, l.heads, l.row(), dense_nch, scale, hb);
+    }
     var r0: usize = 0;
     while (r0 < rows) : (r0 += part_rows) {
         const n = @min(part_rows, rows - r0);
@@ -297,8 +304,9 @@ fn tables(l: Layer, c: Caches) !struct { latent.Table, latent.Table } {
     const rb = l.row() * 2;
     if (c.ps % rb != 0) return error.LatentShape; // pages whole latent rows apart (the token lists' unit)
     if (c.pkt != 0 and c.pks == 0) return error.LatentShape; // a region of pooled keys has its own stride
-    const t: latent.Table = .{ .pt = c.pt, .ps = c.ps, .page_rows = c.ps / rb };
-    return .{ t, .{ .pt = if (c.pkt != 0) c.pkt else c.pt, .ps = if (c.pks != 0) c.pks else c.ps, .page_rows = t.page_rows } };
+    // A paged E4M3 cache (its scales present, `ls`) addresses the token lists by logical position, not BF16 row.
+    const t: latent.Table = .{ .pt = c.pt, .ps = c.ps, .page_rows = c.ps / rb, .logical = c.ls != 0 };
+    return .{ t, .{ .pt = if (c.pkt != 0) c.pkt else c.pt, .ps = if (c.pks != 0) c.pks else c.ps, .page_rows = t.page_rows, .logical = t.logical } };
 }
 
 fn writeKeys(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, rows: usize, pos: u64) !void {

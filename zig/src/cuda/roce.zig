@@ -102,6 +102,7 @@ pub const Gather = struct {
     f: Function,
     post_fn: ?Function = null,
     sum_f32_fn: ?Function = null,
+    strided_fn: ?Function = null,
     max_bytes: usize,
     peer_addr: [max_peers]u64 = @splat(0), // by peerIndex
     peer_rkey: [max_peers][verbs.max_hcas]u32 = @splat(@splat(0)), // by peerIndex, then stripe
@@ -223,6 +224,7 @@ pub const Gather = struct {
         g.f = try g.module.function("roce_gather");
         g.post_fn = g.module.function("roce_gather_post") catch null;
         g.sum_f32_fn = g.module.function("roce_sum_f32") catch null;
+        g.strided_fn = g.module.function("roce_gather_strided") catch null;
         errdefer g.closeHcas();
         for (0..g.n_hca) |h| try g.openHca(io, gpa, h, names[h][0..lens[h]]);
     }
@@ -487,9 +489,21 @@ pub const Gather = struct {
         return bytes > 0 and bytes <= g.max_bytes and bytes % 16 == 0;
     }
 
+    /// Whether a gather of ``bytes`` a rank goes this way, striping across shards of at most ``max_bytes`` when larger.
+    pub fn fitsStriped(g: *const Gather, bytes: usize) bool {
+        if (g.fits(bytes)) return true;
+        return g.strided_fn != null and @import("roce_launch.zig").shards(bytes, g.max_bytes).count > 0;
+    }
+
     /// Every rank's ``bytes`` from ``send`` into ``recv`` in rank order (as ncclAllGather); misaligned is an error.
     pub fn gather(g: *Gather, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize) !void {
         return @import("roce_launch.zig").gather(g, stream, send, recv, bytes, null);
+    }
+
+    /// As ``gather``, splitting messages larger than ``max_bytes`` into consecutive shards into rank-ordered ``recv``.
+    pub fn gatherStriped(g: *Gather, stream: abi.Stream, send: abi.DevicePtr, recv: abi.DevicePtr, bytes: usize) !void {
+        if (g.fits(bytes)) return g.gather(stream, send, recv, bytes);
+        return @import("roce_launch.zig").gatherStriped(g, stream, send, recv, bytes);
     }
 
     /// TP2's rank fold and residual/HC post after the stripe flags; false keeps the ordinary gather and post.

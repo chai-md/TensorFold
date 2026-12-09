@@ -326,8 +326,8 @@ extern "C" __global__ void tf_exl3_prompt_rotate(const __nv_bfloat16* __restrict
     for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
 }
 
-// Gate and up of one width K2 (8: 4 bits, 6: 3 bits), the shared expert skipped before any payload read.
-template <int K2>
+// Gate and up of one width K2 (8: 4 bits, 6: 3 bits, 4: 2 bits), the shared expert skipped before any payload read.
+template <int K2, bool FAST = false>
 __device__ __forceinline__ void prompt_gu(const half* __restrict__ Xg, const half* __restrict__ Xu,
         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
         const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
@@ -340,8 +340,13 @@ __device__ __forceinline__ void prompt_gu(const half* __restrict__ Xg, const hal
 
     __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];   // one buffer for either instantiation
     __shared__ int rows_sh[TPM];
-    if (xdiv > 1) tgateup<TPM, K2>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
-    else tgateup<2 * TPM, K2>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh);
+    if constexpr (FAST) {
+        if (xdiv > 1) tgateup_exl3p<TPM, K2>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
+        else tgateup_exl3p<2 * TPM, K2>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh);
+    } else {
+        if (xdiv > 1) tgateup<TPM, K2>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
+        else tgateup<2 * TPM, K2>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh);
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu(const half* __restrict__ Xg, const half* __restrict__ Xu,
@@ -359,11 +364,53 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_k6(const 
     prompt_gu<6>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
 }
 
-// Block (256 model-width columns, item): y[row][slot][:] = the down epilogue of the item's pairs (this rank's share).
+// Down main loop and epilogue compiled for the item's NBA 8-member column blocks (exl3p fast path).
+template <int K2, int NBA>
+__device__ __forceinline__ void prompt_down_n(const half* __restrict__ Xd, const uint64_t* __restrict__ Td, const half* __restrict__ svh_d,
+        float* __restrict__ y, int K, int D, int slots, int yrow, unsigned char* smem_raw, const int* rows_sh, int cb, int e, int cnt, int warp,
+        int lane) {
+    float acc[TMT][NBA][4];
+    tmain_exl3p<1, TPM, K2, NBA, 4>(Xd, Xd, Td, Td, rows_sh, e, K, D >> 4, cb, 1, smem_raw, acc);
+    float* Ed = reinterpret_cast<float*>(smem_raw);
+    for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
+        if (hf) __syncthreads();
+        tspill_exl3p<NBA>(Ed, DN_ES, warp * TMT * 16, acc, hf);
+        __syncthreads();
+        for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
+            const int p = rows_sh[hf * TPH + i];
+            // yrow == 0 or yrow == slots: y [pairs][D]; else pair p = row * slots + slot lands in y [rows][yrow][D]
+            const size_t at = (yrow == 0 || yrow == slots) ? (size_t)p : (size_t)(p / slots) * yrow + (p % slots);
+#pragma unroll
+            for (int blk = 0; blk < 2; ++blk) {
+                const int n = cb * 256 + blk * 128 + 4 * lane;
+                float v[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) v[j] = Ed[(size_t)i * DN_ES + blk * 128 + 4 * lane + j];
+                fwht128f(v, lane);
+                float o[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) o[j] = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * D + n + j]);
+                // one 16-byte store (y rows and n are 16-byte aligned: Kernels.run checks y)
+                *reinterpret_cast<float4*>(y + at * D + n) = make_float4(o[0], o[1], o[2], o[3]);
+            }
+        }
+    }
+}
+
 template <int K2>
+__device__ __forceinline__ void prompt_down_exl3p(const half* __restrict__ Xd, const uint64_t* __restrict__ Td, const half* __restrict__ svh_d,
+        float* __restrict__ y, int K, int D, int slots, int yrow, unsigned char* smem_raw, const int* rows_sh, int cb, int e, int cnt, int warp,
+        int lane) {
+#define TF_EXL3_PROMPT_DN(NBA) prompt_down_n<K2, NBA>(Xd, Td, svh_d, y, K, D, slots, yrow, smem_raw, rows_sh, cb, e, cnt, warp, lane)
+    TF_EXL3_PROMPT_NBA(cnt, TF_EXL3_PROMPT_DN)
+#undef TF_EXL3_PROMPT_DN
+}
+
+// Block (256 model-width columns, item): y[row][slot][:] = the down epilogue of the item's pairs (this rank's share).
+template <int K2, bool FAST = false>
 __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
-        float* __restrict__ y, int K, int D, int skip) {
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow) {
 
     __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes<K2>()];
     __shared__ int rows_sh[TPM];
@@ -375,25 +422,30 @@ __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const u
     if (threadIdx.x < TPM) rows_sh[threadIdx.x] = (int)threadIdx.x < cnt ? members[first + threadIdx.x] : -1;
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    float acc[TMT][TNB][4];
-    tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
-    float* Ed = reinterpret_cast<float*>(smem_raw);
-    for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
-        if (hf) __syncthreads();
-        tspill(Ed, DN_ES, warp * TMT * 16, acc, hf);
-        __syncthreads();
-        for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
-            const int p = rows_sh[hf * TPH + i];
+    if constexpr (FAST) {
+        prompt_down_exl3p<K2>(Xd, Td, svh_d, y, K, D, slots, yrow, smem_raw, rows_sh, cb, e, cnt, warp, lane);
+    } else {
+        float acc[TMT][TNB][4];
+        tmain<1, TPM, K2>(Xd, Xd, Td, Td, rows_sh, cnt, e, K, D >> 4, cb, 1, reinterpret_cast<half*>(smem_raw), acc);
+        float* Ed = reinterpret_cast<float*>(smem_raw);
+        for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
+            if (hf) __syncthreads();
+            tspill(Ed, DN_ES, warp * TMT * 16, acc, hf);
+            __syncthreads();
+            for (int i = warp; i < TPH && hf * TPH + i < cnt; i += TNW) {
+                const int p = rows_sh[hf * TPH + i];
+                const int row = p / slots, slot = p - row * slots;
 #pragma unroll
-            for (int blk = 0; blk < 2; ++blk) {
-                const int n = cb * 256 + blk * 128 + 4 * lane;
-                float v[4];
+                for (int blk = 0; blk < 2; ++blk) {
+                    const int n = cb * 256 + blk * 128 + 4 * lane;
+                    float v[4];
 #pragma unroll
-                for (int j = 0; j < 4; ++j) v[j] = Ed[(size_t)i * DN_ES + blk * 128 + 4 * lane + j];
-                fwht128(v, lane);
-                float* o = y + (size_t)p * D + n;
+                    for (int j = 0; j < 4; ++j) v[j] = Ed[(size_t)i * DN_ES + blk * 128 + 4 * lane + j];
+                    fwht128(v, lane);
+                    float* o = y + (size_t)(row * yrow + slot) * D + n;
 #pragma unroll
-                for (int j = 0; j < 4; ++j) o[j] = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * D + n + j]);
+                    for (int j = 0; j < 4; ++j) o[j] = v[j] * HAD_SCALE * __half2float(svh_d[(size_t)e * D + n + j]);
+                }
             }
         }
     }
@@ -401,15 +453,15 @@ __device__ __forceinline__ void prompt_down(const half* __restrict__ Xd, const u
 
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
-        float* __restrict__ y, int K, int D, int skip) {
-    prompt_down<8>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow) {
+    prompt_down<8>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, slots, yrow);
 }
 
 // The same at 3 bits (3-bit mcg down), the arguments tf_exl3_prompt_down's.
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_k6(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
-        float* __restrict__ y, int K, int D, int skip) {
-    prompt_down<6>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow) {
+    prompt_down<6>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, slots, yrow);
 }
 
 // Mixed widths (a K2 an expert: full GLM-5.3's EXL3): one launch a width over every item, the others' items left alone.
@@ -448,20 +500,403 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu_m8(const 
 // Down of the layer's 2-bit experts (tf_exl3_prompt_down's arguments, then each expert's width).
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_m4(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
-        float* __restrict__ y, int K, int D, int skip, const int* __restrict__ k2) {
-    if (!other_width<4>(items, counts, k2, skip)) prompt_down<4>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow, const int* __restrict__ k2) {
+    if (!other_width<4>(items, counts, k2, skip)) prompt_down<4>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, slots, yrow);
 }
 
 // Down of the layer's 3-bit experts (tf_exl3_prompt_down's arguments, then each expert's width).
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_m6(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
-        float* __restrict__ y, int K, int D, int skip, const int* __restrict__ k2) {
-    if (!other_width<6>(items, counts, k2, skip)) prompt_down<6>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow, const int* __restrict__ k2) {
+    if (!other_width<6>(items, counts, k2, skip)) prompt_down<6>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, slots, yrow);
 }
 
 // Down of the layer's 4-bit experts (tf_exl3_prompt_down's arguments, then each expert's width).
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_down_m8(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
         const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
-        float* __restrict__ y, int K, int D, int skip, const int* __restrict__ k2) {
-    if (!other_width<8>(items, counts, k2, skip)) prompt_down<8>(Xd, Td, items, counts, members, svh_d, y, K, D, skip);
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow, const int* __restrict__ k2) {
+    if (!other_width<8>(items, counts, k2, skip)) prompt_down<8>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, slots, yrow);
+}
+
+// 1.3.5 exl3p fast-path prompt kernels (gated at runtime by TF_GLM_EXL3P=1, default 0): identical ABI and skip guard.
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p_prompt_gu(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
+    prompt_gu<8, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p_prompt_gu_k6(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
+    prompt_gu<6, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p_prompt_down(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow) {
+    prompt_down<8, true>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p_prompt_down_k6(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow) {
+    prompt_down<6, true>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p_prompt_gu_m4(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<4>(items, counts, k2, skip)) prompt_gu<4, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p_prompt_gu_m6(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<6>(items, counts, k2, skip)) prompt_gu<6, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p_prompt_gu_m8(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<8>(items, counts, k2, skip)) prompt_gu<8, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p_prompt_down_m4(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow, const int* __restrict__ k2) {
+    if (!other_width<4>(items, counts, k2, skip)) prompt_down<4, true>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p_prompt_down_m6(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow, const int* __restrict__ k2) {
+    if (!other_width<6>(items, counts, k2, skip)) prompt_down<6, true>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p_prompt_down_m8(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow, const int* __restrict__ k2) {
+    if (!other_width<8>(items, counts, k2, skip)) prompt_down<8, true>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, slots, yrow);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// exl3p_v2 prompt kernels (gated at runtime by TF_GLM_EXL3P_V2=1, default 0): bodies in exl3_prompt.cuh.
+extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3p2_prompt_gu_shx(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
+    prompt_gu_v2<8, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3p2_prompt_gu(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
+    prompt_gu_v2<8, false>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3p2_prompt_gu_k6_shx(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
+    prompt_gu_v2<6, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3p2_prompt_gu_k6(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
+    prompt_gu_v2<6, false>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3p2_prompt_down(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, float* __restrict__ y2, int split_p, int K, int D, int skip, int slots, int yrow) {
+    prompt_down_v2<8>(Xd, Td, items, counts, members, svh_d, y, y2, split_p, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3p2_prompt_down_k6(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, float* __restrict__ y2, int split_p, int K, int D, int skip, int slots, int yrow) {
+    prompt_down_v2<6>(Xd, Td, items, counts, members, svh_d, y, y2, split_p, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3p2_prompt_gu_m4_shx(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<4>(items, counts, k2, skip)) prompt_gu_v2<4, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3p2_prompt_gu_m4(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<4>(items, counts, k2, skip)) prompt_gu_v2<4, false>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3p2_prompt_gu_m6_shx(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<6>(items, counts, k2, skip)) prompt_gu_v2<6, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3p2_prompt_gu_m6(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<6>(items, counts, k2, skip)) prompt_gu_v2<6, false>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3p2_prompt_gu_m8_shx(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<8>(items, counts, k2, skip)) prompt_gu_v2<8, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3p2_prompt_gu_m8(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<8>(items, counts, k2, skip)) prompt_gu_v2<8, false>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3p2_prompt_down_m4(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, float* __restrict__ y2, int split_p, int K, int D, int skip, int slots, int yrow, const int* __restrict__ k2) {
+    if (!other_width<4>(items, counts, k2, skip)) prompt_down_v2<4>(Xd, Td, items, counts, members, svh_d, y, y2, split_p, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3p2_prompt_down_m6(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, float* __restrict__ y2, int split_p, int K, int D, int skip, int slots, int yrow, const int* __restrict__ k2) {
+    if (!other_width<6>(items, counts, k2, skip)) prompt_down_v2<6>(Xd, Td, items, counts, members, svh_d, y, y2, split_p, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(512, 1) tf_exl3p2_prompt_down_m8(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, float* __restrict__ y2, int split_p, int K, int D, int skip, int slots, int yrow, const int* __restrict__ k2) {
+    if (!other_width<8>(items, counts, k2, skip)) prompt_down_v2<8>(Xd, Td, items, counts, members, svh_d, y, y2, split_p, K, D, skip, slots, yrow);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// exl3p_w80 prompt kernels (gated at runtime by TF_GLM_EXL3P_W80=1, default 0): 80-member items at 256 threads / 2 CTA/SM.
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3pw_prompt_gu_shx(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
+    prompt_gu_w80<8, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3pw_prompt_gu(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
+    prompt_gu_w80<8, false>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3pw_prompt_gu_k6_shx(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
+    prompt_gu_w80<6, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3pw_prompt_gu_k6(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
+    prompt_gu_w80<6, false>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3pw_prompt_down(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow) {
+    prompt_down_w80<8>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3pw_prompt_down_k6(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow) {
+    prompt_down_w80<6>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3pw_prompt_gu_m4_shx(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<4>(items, counts, k2, skip)) prompt_gu_w80<4, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3pw_prompt_gu_m4(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<4>(items, counts, k2, skip)) prompt_gu_w80<4, false>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3pw_prompt_gu_m6_shx(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<6>(items, counts, k2, skip)) prompt_gu_w80<6, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3pw_prompt_gu_m6(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<6>(items, counts, k2, skip)) prompt_gu_w80<6, false>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3pw_prompt_gu_m8_shx(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<8>(items, counts, k2, skip)) prompt_gu_w80<8, true>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3pw_prompt_gu_m8(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<8>(items, counts, k2, skip)) prompt_gu_w80<8, false>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3pw_prompt_down_m4(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow, const int* __restrict__ k2) {
+    if (!other_width<4>(items, counts, k2, skip)) prompt_down_w80<4>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3pw_prompt_down_m6(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow, const int* __restrict__ k2) {
+    if (!other_width<6>(items, counts, k2, skip)) prompt_down_w80<6>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3pw_prompt_down_m8(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, int K, int D, int skip, int slots, int yrow, const int* __restrict__ k2) {
+    if (!other_width<8>(items, counts, k2, skip)) prompt_down_w80<8>(Xd, Td, items, counts, members, svh_d, y, K, D, skip, slots, yrow);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// exl3p_w128 prompt kernels (gated at runtime by TF_GLM_EXL3P_W128=1 and TF_GLM_EXL3P_FUSED_ROT=1, default 0):
+// 128-member items at 256 threads / 2 CTA/SM (TMT=1, PS=4, deep cp_wait<2>, L2 evict_first, PDL weight-first).
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p128_prompt_gu(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
+    prompt_gu_w128<8>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p128_prompt_gu_k6(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip) {
+    prompt_gu_w128<6>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p128_prompt_gu_m4(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<4>(items, counts, k2, skip)) prompt_gu_w128<4>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p128_prompt_gu_m6(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<6>(items, counts, k2, skip)) prompt_gu_w128<6>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p128_prompt_gu_m8(const half* __restrict__ Xg, const half* __restrict__ Xu,
+        const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts,
+        const int* __restrict__ members, const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, int xdiv, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<8>(items, counts, k2, skip)) prompt_gu_w128<8>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p128_prompt_gu_rot(const __nv_bfloat16* __restrict__ xa,
+        const __nv_bfloat16* __restrict__ xb, int x_stride, int split_p, int slots, const half* __restrict__ suh_g,
+        const half* __restrict__ suh_u, const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+        const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, float limit, int act_mode, int skip) {
+    prompt_gu_w128_rot<8>(xa, xb, x_stride, split_p, slots, suh_g, suh_u, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p128_prompt_gu_rot_k6(const __nv_bfloat16* __restrict__ xa,
+        const __nv_bfloat16* __restrict__ xb, int x_stride, int split_p, int slots, const half* __restrict__ suh_g,
+        const half* __restrict__ suh_u, const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+        const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, float limit, int act_mode, int skip) {
+    prompt_gu_w128_rot<6>(xa, xb, x_stride, split_p, slots, suh_g, suh_u, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p128_prompt_gu_rot_m4(const __nv_bfloat16* __restrict__ xa,
+        const __nv_bfloat16* __restrict__ xb, int x_stride, int split_p, int slots, const half* __restrict__ suh_g,
+        const half* __restrict__ suh_u, const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+        const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<4>(items, counts, k2, skip)) prompt_gu_w128_rot<4>(xa, xb, x_stride, split_p, slots, suh_g, suh_u, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p128_prompt_gu_rot_m6(const __nv_bfloat16* __restrict__ xa,
+        const __nv_bfloat16* __restrict__ xb, int x_stride, int split_p, int slots, const half* __restrict__ suh_g,
+        const half* __restrict__ suh_u, const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+        const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<6>(items, counts, k2, skip)) prompt_gu_w128_rot<6>(xa, xb, x_stride, split_p, slots, suh_g, suh_u, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p128_prompt_gu_rot_m8(const __nv_bfloat16* __restrict__ xa,
+        const __nv_bfloat16* __restrict__ xb, int x_stride, int split_p, int slots, const half* __restrict__ suh_g,
+        const half* __restrict__ suh_u, const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
+        const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d,
+        half* __restrict__ xd, int K, int N, float limit, int act_mode, int skip, const int* __restrict__ k2) {
+    if (!other_width<8>(items, counts, k2, skip)) prompt_gu_w128_rot<8>(xa, xb, x_stride, split_p, slots, suh_g, suh_u, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, limit, act_mode, skip);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p128_prompt_down(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, float* __restrict__ y2, int split_p, int K, int D, int skip, int slots, int yrow) {
+    prompt_down_w128<8>(Xd, Td, items, counts, members, svh_d, y, y2, split_p, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p128_prompt_down_k6(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, float* __restrict__ y2, int split_p, int K, int D, int skip, int slots, int yrow) {
+    prompt_down_w128<6>(Xd, Td, items, counts, members, svh_d, y, y2, split_p, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p128_prompt_down_m4(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, float* __restrict__ y2, int split_p, int K, int D, int skip, int slots, int yrow, const int* __restrict__ k2) {
+    if (!other_width<4>(items, counts, k2, skip)) prompt_down_w128<4>(Xd, Td, items, counts, members, svh_d, y, y2, split_p, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p128_prompt_down_m6(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, float* __restrict__ y2, int split_p, int K, int D, int skip, int slots, int yrow, const int* __restrict__ k2) {
+    if (!other_width<6>(items, counts, k2, skip)) prompt_down_w128<6>(Xd, Td, items, counts, members, svh_d, y, y2, split_p, K, D, skip, slots, yrow);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3p128_prompt_down_m8(const half* __restrict__ Xd, const uint64_t* __restrict__ Td,
+        const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_d,
+        float* __restrict__ y, float* __restrict__ y2, int split_p, int K, int D, int skip, int slots, int yrow, const int* __restrict__ k2) {
+    if (!other_width<8>(items, counts, k2, skip)) prompt_down_w128<8>(Xd, Td, items, counts, members, svh_d, y, y2, split_p, K, D, skip, slots, yrow);
 }

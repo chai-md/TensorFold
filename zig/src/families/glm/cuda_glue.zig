@@ -27,6 +27,14 @@ pub const Set = struct {
     /// TFQ5 (1.5..5.0 bpw Gaussian Trellis) dense matmul kernels when loaded for a TFQ5 checkpoint.
     tfq5: ?*const cuda.tfq5.Kernels = null,
     tfq5_prefill: cuda.tfq5.PrefillKind = .fp16,
+    /// TF_GLM_EXL3_PROMPT_TAIL=1: accepted, inert (the prompt MoE dispatch's tail path is not ported).
+    exl3_prompt_tail: bool = false,
+    /// Prompt MLA absorb_q / expand_v on BF16 tensor cores (TF_GLM_ABSORB_MMA=1; off by default; NLL-equivalent, not bitwise SIMT).
+    absorb_mma: bool = false,
+    /// Prompt sparse MLA fused chunk+merge kernels for lw=512 (TF_GLM_MLA_FUSED=1; off by default).
+    mla_fused: bool = false,
+    /// Prompt dense MLA fused chunk+merge kernels for lw=512 (TF_GLM_MLA_DENSE_FUSED=1; requires mla_fused; off by default).
+    mla_dense_fused: bool = false,
 };
 
 /// A hidden-size norm's weight: bf16, or float32 (FP4-Local's) read as float32 by the _f32w kernels.
@@ -66,8 +74,11 @@ pub const Kernels = struct {
     hc_finish_f32w: cuda.Function,
     absorb_q: cuda.Function,
     expand_v: cuda.Function,
+    latent_mma_kn: cuda.Function, // glm_glue_num.cuh: absorb_q on tensor cores (prompt chunks, TF_GLM_ABSORB_MMA=1)
+    latent_mma_nk: cuda.Function, // and expand_v
     lat_write: cuda.Function,
     lat_write_fp8: cuda.Function,
+    lat_write_fp8_paged: cuda.Function,
     index_write: cuda.Function,
     pool_keys: cuda.Function,
     select_rows: cuda.Function,
@@ -86,6 +97,20 @@ pub const Kernels = struct {
     chunks_32: cuda.Function,
     chunks_16_fp8: cuda.Function,
     chunks_32_fp8: cuda.Function,
+    chunks_16_fp8_paged: cuda.Function,
+    chunks_32_fp8_paged: cuda.Function,
+    chunks_16_fused: cuda.Function,
+    chunks_32_fused: cuda.Function,
+    chunks_16_fp8_fused: cuda.Function,
+    chunks_32_fp8_fused: cuda.Function,
+    chunks_16_fp8_paged_fused: cuda.Function,
+    chunks_32_fp8_paged_fused: cuda.Function,
+    chunks_16_dense_fused: cuda.Function,
+    chunks_32_dense_fused: cuda.Function,
+    chunks_16_fp8_dense_fused: cuda.Function,
+    chunks_32_fp8_dense_fused: cuda.Function,
+    chunks_16_fp8_paged_dense_fused: cuda.Function,
+    chunks_32_fp8_paged_dense_fused: cuda.Function,
     merge: cuda.Function,
     scores: cuda.Function,
 
@@ -98,9 +123,30 @@ pub const Kernels = struct {
         try k.chunks_32.allowDynamicShared(chunksSmem(32));
         try k.chunks_16_fp8.allowDynamicShared(chunksSmem(16));
         try k.chunks_32_fp8.allowDynamicShared(chunksSmem(32));
+        try k.chunks_16_fp8_paged.allowDynamicShared(chunksSmem(16));
+        try k.chunks_32_fp8_paged.allowDynamicShared(chunksSmem(32));
+        try k.chunks_16_fused.allowDynamicShared(chunksSmem(16));
+        try k.chunks_32_fused.allowDynamicShared(chunksSmem(32));
+        try k.chunks_16_fp8_fused.allowDynamicShared(chunksSmem(16));
+        try k.chunks_32_fp8_fused.allowDynamicShared(chunksSmem(32));
+        try k.chunks_16_fp8_paged_fused.allowDynamicShared(chunksSmem(16));
+        try k.chunks_32_fp8_paged_fused.allowDynamicShared(chunksSmem(32));
+        try k.chunks_16_dense_fused.allowDynamicShared(chunksSmem(16));
+        try k.chunks_32_dense_fused.allowDynamicShared(chunksSmem(32));
+        try k.chunks_16_fp8_dense_fused.allowDynamicShared(chunksSmem(16));
+        try k.chunks_32_fp8_dense_fused.allowDynamicShared(chunksSmem(32));
+        try k.chunks_16_fp8_paged_dense_fused.allowDynamicShared(chunksSmem(16));
+        try k.chunks_32_fp8_paged_dense_fused.allowDynamicShared(chunksSmem(32));
+        try k.latent_mma_kn.allowDynamicShared(latent_mma_smem[0]);
+        try k.latent_mma_nk.allowDynamicShared(latent_mma_smem[1]);
         return k;
     }
 };
+
+/// glm_glue_num.cuh's head-batched prompt GEMMs: dynamic smem their 3 stages need, 3 x LatTile<B_KN>::STAGE of
+/// LBM x LAP + (LBK x LBP or LBN x LAP) bf16. Written out because a .cuh cannot export a constant; changing STAGES
+/// or the paddings there means changing these two numbers here.
+pub const latent_mma_smem = [2]u32{ 3 * (128 * 40 + 32 * 136) * 2, 3 * (128 * 40 + 128 * 40) * 2 };
 
 /// An element-wise kernel's launch: a block of 256 columns, `rows` x the blocks to cover `d`.
 fn rowsLaunch(f: cuda.Function, stream: cuda.Stream, a: *cuda.Args, rows: usize, d: usize) !void {

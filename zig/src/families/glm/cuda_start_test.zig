@@ -21,6 +21,7 @@ const World = struct {
     notifications: usize = 0,
     fail_start: bool = false,
     fail_engine: bool = false,
+    fail_rank: ?usize = null, // the only rank whose construction fails (null: any)
     expected_world: usize = 2,
     reports: usize = 0,
     report: [256]u8 = undefined,
@@ -53,7 +54,7 @@ fn construct(a: Args, settings: Settings) anyerror!void {
     try std.testing.expect(a.world.reports > 0);
     a.world.constructed[a.rank] = true;
     a.world.settings[a.rank] = settings;
-    if (a.world.fail_engine) return error.InjectedEngineFailure;
+    if (a.world.fail_engine and (a.world.fail_rank == null or a.world.fail_rank.? == a.rank)) return error.InjectedEngineFailure;
     a.world.waiting[a.rank] = true;
 }
 
@@ -61,34 +62,32 @@ fn run(w: *World, rank: usize, world: usize, text: ?[]const u8, kv8: bool) !void
     return startup.open(std.testing.io, Place{ .rank = rank, .world = world }, text, Settings{ .kv8 = kv8 }, Watch{ .world = w, .rank = rank }, Args{ .world = w, .rank = rank }, construct, recordReport);
 }
 
+/// A rank that fails before constructing tells the peer that waits for it (an E4M3 pool now pages too, so the
+/// paging parser no longer refuses one: the injected engine failure stands in for any startup refusal).
 fn refusal(rank: usize) !void {
-    for ([_][]const u8{ "on", "all", "1" }) |mode| {
-        var w: World = .{};
+    {
+        var w: World = .{ .fail_engine = true, .fail_rank = rank };
         const peer = 1 - rank;
-        try run(&w, peer, 2, "auto", true);
+        try run(&w, peer, 2, "auto", false);
         try std.testing.expect(w.waiting[peer]);
-        try std.testing.expectError(error.Fp8OnPages, run(&w, rank, 2, mode, true));
-        try std.testing.expectEqualStrings("Fp8OnPages", w.refused[peer] orelse "waiting for missing rank");
+        try std.testing.expectError(error.InjectedEngineFailure, run(&w, rank, 2, "auto", false));
+        try std.testing.expectEqualStrings("InjectedEngineFailure", w.refused[peer] orelse "waiting for missing rank");
         try std.testing.expect(!w.waiting[peer]);
         try std.testing.expect(w.connected[rank] and w.connected[peer]);
-        try std.testing.expect(!w.constructed[rank]);
         try std.testing.expectEqual(@as(usize, 2), w.starts);
-        try std.testing.expectEqual(@as(usize, 1), w.notifications);
-        try std.testing.expectEqual(@as(usize, 1), w.reports);
     }
 }
 
-test "GLM startup: refusing rank zero promptly tells the waiting follower Fp8OnPages" {
+test "GLM startup: refusing rank zero promptly tells the waiting follower" {
     try refusal(0);
 }
 
-test "GLM startup: refusing follower promptly tells waiting rank zero Fp8OnPages" {
+test "GLM startup: refusing follower promptly tells waiting rank zero" {
     try refusal(1);
 }
 
 test "GLM startup: valid modes reach construction with every other setting intact" {
     for ([_]bool{ false, true }) |kv8| for ([_][]const u8{ "auto", "off", "0", "on", "all" }) |mode| {
-        if (kv8 and (std.mem.eql(u8, mode, "on") or std.mem.eql(u8, mode, "all"))) continue;
         var w: World = .{};
         try run(&w, 0, 2, mode, kv8);
         try std.testing.expect(w.connected[0]);
@@ -146,14 +145,8 @@ test "GLM startup: legacy paging matrix preserves settings and reports each rank
         const last_rank = @min(world, 2);
         for (0..last_rank) |rank| {
             var w: World = .{ .expected_world = world };
-            if (kv8 and c.fp8_refuses) {
-                try std.testing.expectError(error.Fp8OnPages, run(&w, rank, world, c.raw, kv8));
-                try std.testing.expect(!w.constructed[rank]);
-                try std.testing.expectEqual(@as(usize, 0), w.reports);
-                try std.testing.expectEqual(@as(usize, 1), w.notifications);
-                continue;
-            }
-            const pages = !kv8 and (if (world == 1) c.single else c.multi);
+            // An E4M3 pool pages on the same matrix: its pages hold codes and scales.
+            const pages = if (world == 1) c.single else c.multi;
             try run(&w, rank, world, c.raw, kv8);
             try std.testing.expectEqualDeep(Settings{ .kv8 = kv8, .pages = pages }, w.settings[rank].?);
             try std.testing.expectEqual(@as(usize, 1), w.reports);
@@ -186,7 +179,6 @@ test "GLM startup: TF_GLM_KV_SPLIT is refused by name at one rank, off pages or 
         .{ .world = 1, .text = null, .err = error.KvSplitNeedsRanks }, // auto pages are off at one rank: ranks named first
         .{ .world = 1, .text = "on", .err = error.KvSplitNeedsRanks },
         .{ .world = 2, .text = "off", .err = error.KvSplitNeedsPages },
-        .{ .world = 2, .text = null, .kv8 = true, .err = error.KvSplitNeedsPages }, // fp8 keeps windows under auto
         .{ .world = 2, .text = "on", .host = 1, .err = error.KvSplitOnHost },
     }) |c| for (0..c.world) |rank| {
         var w: World = .{ .expected_world = c.world };
