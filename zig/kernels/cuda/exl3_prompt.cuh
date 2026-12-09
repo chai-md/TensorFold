@@ -1233,12 +1233,32 @@ __device__ __forceinline__ void prompt_down_w80(const half* __restrict__ Xd, con
 // Every output element executes the exact same ascending-K mma.m16n8k16 chain, fwht128f, and SwiGLU ops as baseline.
 constexpr int TPM128 = 128, TPH128 = 32, TXS128 = TBK, PS128 = 4;
 
-// Unconditional 16-byte global->shared async copy (L1-bypass) for streaming weights.
-// Avoid `cp.async ... L2::cache_hint` here: CUDA 13.0 ptxas for sm_121 miscompiles it whenever any
-// uniform register (`sbase` or stage offset) folds into the shared address alongside a custom `desc[UR]`,
-// emitting an illegal `LDGSTS.E.BYPASS.128 [R+UR0+imm], desc[UR1][...]` (odd descriptor -> trap 715).
-__device__ __forceinline__ void cp16_w(uint32_t dst, const void* src) {
+// Streaming L2 eviction policy (evict_first, fraction 1.0) for read-once expert weights.
+__device__ __forceinline__ uint64_t l2_evict_first_w128() {
+#if __CUDA_ARCH__ >= 800
+    uint64_t p;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(p));
+    return p;
+#else
+    return 0ull;
+#endif
+}
+
+// Unconditional 16-byte global->shared async copy (L1-bypass + L2 evict_first) for streaming weights.
+// Workaround for CUDA 13.0 ptxas sm_121 bug: when any uniform register (`sbase`, `wbase`, `fill`, `wfill`)
+// folds into the shared address operand of `cp.async ... L2::cache_hint`, ptxas mis-encodes the instruction as
+// `LDGSTS.E.BYPASS.128 [R+UR0+imm], desc[UR1][...]` (odd descriptor -> CUDA_ERROR_ILLEGAL_INSTRUCTION 715).
+// Materializing `dst` through an identity `prmt.b32 %0, %1, 0, 0x3210` prevents UR address-mode folding into
+// LDGSTS, guaranteeing valid `LDGSTS.E.BYPASS.128 [Rd], desc[UR_even][Rsrc.64]` with 0 extra live registers.
+__device__ __forceinline__ void cp16_w(uint32_t dst, const void* src, uint64_t pol) {
+#if __CUDA_ARCH__ >= 800
+    uint32_t d;
+    asm volatile("prmt.b32 %0, %1, 0, 0x3210;\n" : "=r"(d) : "r"(dst));
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src), "l"(pol));
+#else
+    (void)pol;
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(src));
+#endif
 }
 
 __device__ __forceinline__ void stg_cs_f4(float* dst, float v0, float v1, float v2, float v3) {
@@ -1314,6 +1334,7 @@ __device__ __forceinline__ void tmain_w128(const half* __restrict__ X, const uin
     const uint32_t* ws = T + ((size_t)wkk * NTILES + wnt) * TW + wpart * 4;
     const uint32_t wd = sbase + (uint32_t)(TPM128 * TXS128 * 2 + ((wkk * 8 + wq) * TW + wpart * 4) * 4);
     const size_t wstep = (size_t)TKT * NTILES * TW;
+    const uint64_t wpol = l2_evict_first_w128();
 
     auto issue_x = [&](int c, uint32_t off) {
 #pragma unroll
@@ -1324,7 +1345,7 @@ __device__ __forceinline__ void tmain_w128(const half* __restrict__ X, const uin
     if constexpr (PDL_WFIRST) {
 #pragma unroll
         for (int s = 0; s < PS128 - 1; ++s)
-            if (s < chunks && won) cp16_w(wd + (uint32_t)(s * SB), ws + (size_t)s * wstep);
+            if (s < chunks && won) cp16_w(wd + (uint32_t)(s * SB), ws + (size_t)s * wstep, wpol);
         qmm_frag::grid_wait();
         qmm_frag::grid_launch();
 #pragma unroll
@@ -1337,7 +1358,7 @@ __device__ __forceinline__ void tmain_w128(const half* __restrict__ X, const uin
         for (int s = 0; s < PS128 - 1; ++s) {
             if (s < chunks) {
                 issue_x(s, (uint32_t)(s * SB));
-                if (won) cp16_w(wd + (uint32_t)(s * SB), ws + (size_t)s * wstep);
+                if (won) cp16_w(wd + (uint32_t)(s * SB), ws + (size_t)s * wstep, wpol);
             }
             cp_commit();
         }
@@ -1375,7 +1396,7 @@ __device__ __forceinline__ void tmain_w128(const half* __restrict__ X, const uin
         __syncthreads();
         if (c + PS128 - 1 < chunks) {
             issue_x(c + PS128 - 1, fill);
-            if (won) cp16_w(wd + fill, ws + (size_t)(c + PS128 - 1) * wstep);
+            if (won) cp16_w(wd + fill, ws + (size_t)(c + PS128 - 1) * wstep, wpol);
         }
         cp_commit();
         fill = fill + SB == (uint32_t)(PS128 * SB) ? 0u : fill + SB;
@@ -1440,11 +1461,12 @@ __device__ __forceinline__ void tmain_w128_rot(const __nv_bfloat16* __restrict__
     const uint32_t* ws = T + ((size_t)wkk * NTILES + wnt) * TW + wpart * 4;
     const uint32_t wd = wbase + (uint32_t)(((wkk * 8 + wq) * TW + wpart * 4) * 4);
     const size_t wstep = (size_t)TKT * NTILES * TW;
+    const uint64_t wpol = l2_evict_first_w128();
 
     // Issue 3 weight stages ahead so DRAM streams while k128=0 rotates.
 #pragma unroll
     for (int s = 0; s < PS128 - 1; ++s) {
-        if (s < chunks && won) cp16_w(wd + (uint32_t)(s * WSB), ws + (size_t)s * wstep);
+        if (s < chunks && won) cp16_w(wd + (uint32_t)(s * WSB), ws + (size_t)s * wstep, wpol);
         cp_commit();
     }
 
@@ -1509,7 +1531,7 @@ __device__ __forceinline__ void tmain_w128_rot(const __nv_bfloat16* __restrict__
             const int c = b * 4 + sub;
             cp_wait<PS128 - 2>();
             __syncthreads();
-            if (c + PS128 - 1 < chunks && won) cp16_w(wd + wfill, ws + (size_t)(c + PS128 - 1) * wstep);
+            if (c + PS128 - 1 < chunks && won) cp16_w(wd + wfill, ws + (size_t)(c + PS128 - 1) * wstep, wpol);
             cp_commit();
             wfill = wfill + WSB == (uint32_t)(PS128 * WSB) ? 0u : wfill + WSB;
             uint32_t A[2][4];
