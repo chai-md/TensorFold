@@ -1228,27 +1228,17 @@ __device__ __forceinline__ void prompt_down_w80(const half* __restrict__ Xd, con
 //  - down runs BN=128 (grid.x = D/128, TMT=1, PS=4, 40 KiB SMEM -> 2 CTA/SM) with single/paired y/y2 scatter
 //    and st.global.cs streaming stores so 268 MB/layer write-only ey does not thrash L2;
 //  - deep cp.async pipeline (cp_wait<PS-2> = cp_wait<2>: 3 full stages in flight, no pipeline drain),
-//    L2::evict_first on streaming weights, and PDL weight-first prologue on down;
+//    and PDL weight-first prologue on down;
 //  - optional fused on-the-fly rot_in (TF_GLM_EXL3P_FUSED_ROT=1) for shx=false skips rot_in and 268 MB/layer xg/xu.
 // Every output element executes the exact same ascending-K mma.m16n8k16 chain, fwht128f, and SwiGLU ops as baseline.
 constexpr int TPM128 = 128, TPH128 = 32, TXS128 = TBK, PS128 = 4;
 
-__device__ __forceinline__ uint64_t l2_evict_first() {
-#if __CUDA_ARCH__ >= 800
-    uint64_t p;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(p));
-    return p;
-#else
-    return 0ull;
-#endif
-}
-
-__device__ __forceinline__ void cp16_ef(uint32_t dst, const void* src, uint64_t policy) {
-#if __CUDA_ARCH__ >= 800
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "l"(policy));
-#else
+// Unconditional 16-byte global->shared async copy (L1-bypass) for streaming weights.
+// Avoid `cp.async ... L2::cache_hint` here: CUDA 13.0 ptxas for sm_121 miscompiles it whenever any
+// uniform register (`sbase` or stage offset) folds into the shared address alongside a custom `desc[UR]`,
+// emitting an illegal `LDGSTS.E.BYPASS.128 [R+UR0+imm], desc[UR1][...]` (odd descriptor -> trap 715).
+__device__ __forceinline__ void cp16_w(uint32_t dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(dst), "l"(src));
-#endif
 }
 
 __device__ __forceinline__ void stg_cs_f4(float* dst, float v0, float v1, float v2, float v3) {
@@ -1296,7 +1286,6 @@ __device__ __forceinline__ void tmain_w128(const half* __restrict__ X, const uin
     const int chunks = K / TBK;
     const uint32_t* T = reinterpret_cast<const uint32_t*>(tp[e]);
     const uint32_t sbase = (uint32_t)__cvta_generic_to_shared(smem);
-    const uint64_t wpol = l2_evict_first();
 
 #pragma unroll
     for (int j = 0; j < NBA; ++j)
@@ -1335,7 +1324,7 @@ __device__ __forceinline__ void tmain_w128(const half* __restrict__ X, const uin
     if constexpr (PDL_WFIRST) {
 #pragma unroll
         for (int s = 0; s < PS128 - 1; ++s)
-            if (s < chunks && won) cp16_ef(wd + (uint32_t)(s * SB), ws + (size_t)s * wstep, wpol);
+            if (s < chunks && won) cp16_w(wd + (uint32_t)(s * SB), ws + (size_t)s * wstep);
         qmm_frag::grid_wait();
         qmm_frag::grid_launch();
 #pragma unroll
@@ -1348,7 +1337,7 @@ __device__ __forceinline__ void tmain_w128(const half* __restrict__ X, const uin
         for (int s = 0; s < PS128 - 1; ++s) {
             if (s < chunks) {
                 issue_x(s, (uint32_t)(s * SB));
-                if (won) cp16_ef(wd + (uint32_t)(s * SB), ws + (size_t)s * wstep, wpol);
+                if (won) cp16_w(wd + (uint32_t)(s * SB), ws + (size_t)s * wstep);
             }
             cp_commit();
         }
@@ -1386,7 +1375,7 @@ __device__ __forceinline__ void tmain_w128(const half* __restrict__ X, const uin
         __syncthreads();
         if (c + PS128 - 1 < chunks) {
             issue_x(c + PS128 - 1, fill);
-            if (won) cp16_ef(wd + fill, ws + (size_t)(c + PS128 - 1) * wstep, wpol);
+            if (won) cp16_w(wd + fill, ws + (size_t)(c + PS128 - 1) * wstep);
         }
         cp_commit();
         fill = fill + SB == (uint32_t)(PS128 * SB) ? 0u : fill + SB;
@@ -1437,7 +1426,6 @@ __device__ __forceinline__ void tmain_w128_rot(const __nv_bfloat16* __restrict__
     const uint32_t* T = reinterpret_cast<const uint32_t*>(tp[e]);
     const uint32_t sbase = (uint32_t)__cvta_generic_to_shared(smem);
     const uint32_t wbase = sbase + (uint32_t)XBYTES;
-    const uint64_t wpol = l2_evict_first();
 
 #pragma unroll
     for (int j = 0; j < NBA; ++j)
@@ -1456,7 +1444,7 @@ __device__ __forceinline__ void tmain_w128_rot(const __nv_bfloat16* __restrict__
     // Issue 3 weight stages ahead so DRAM streams while k128=0 rotates.
 #pragma unroll
     for (int s = 0; s < PS128 - 1; ++s) {
-        if (s < chunks && won) cp16_ef(wd + (uint32_t)(s * WSB), ws + (size_t)s * wstep, wpol);
+        if (s < chunks && won) cp16_w(wd + (uint32_t)(s * WSB), ws + (size_t)s * wstep);
         cp_commit();
     }
 
@@ -1521,7 +1509,7 @@ __device__ __forceinline__ void tmain_w128_rot(const __nv_bfloat16* __restrict__
             const int c = b * 4 + sub;
             cp_wait<PS128 - 2>();
             __syncthreads();
-            if (c + PS128 - 1 < chunks && won) cp16_ef(wd + wfill, ws + (size_t)(c + PS128 - 1) * wstep, wpol);
+            if (c + PS128 - 1 < chunks && won) cp16_w(wd + wfill, ws + (size_t)(c + PS128 - 1) * wstep);
             cp_commit();
             wfill = wfill + WSB == (uint32_t)(PS128 * WSB) ? 0u : wfill + WSB;
             uint32_t A[2][4];
@@ -1619,12 +1607,12 @@ __device__ __forceinline__ void tgateup_w128_n(const half* __restrict__ Xg, cons
     }
 }
 
-template <int K2>
+template <int K2, bool CHECK_K2 = false>
 __device__ __forceinline__ void prompt_gu_w128(const half* __restrict__ Xg, const half* __restrict__ Xu,
         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items,
         const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_g,
         const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd, int K, int N, int xdiv,
-        float limit, int act_mode, int skip) {
+        float limit, int act_mode, int skip, const int* __restrict__ k2 = nullptr) {
     (void)act_mode;
     qmm_frag::grid_wait();
     qmm_frag::grid_launch();
@@ -1632,6 +1620,9 @@ __device__ __forceinline__ void prompt_gu_w128(const half* __restrict__ Xg, cons
     if (item >= counts[0]) return;
     const int e = items[3 * item];
     if (e == skip) return;
+    if constexpr (CHECK_K2) {
+        if (k2[e] != K2) return;
+    }
     const int first = items[3 * item + 1], cnt = items[3 * item + 2];
     extern __shared__ __align__(16) unsigned char smem_raw[];
     __shared__ int rows_sh[TPM128];
@@ -1643,13 +1634,13 @@ __device__ __forceinline__ void prompt_gu_w128(const half* __restrict__ Xg, cons
 #undef TF_EXL3_PROMPT_GU128
 }
 
-template <int K2>
+template <int K2, bool CHECK_K2 = false>
 __device__ __forceinline__ void prompt_gu_w128_rot(const __nv_bfloat16* __restrict__ xa, const __nv_bfloat16* __restrict__ xb,
         int x_stride, int split_p, int slots, const half* __restrict__ suh_g, const half* __restrict__ suh_u,
         const uint64_t* __restrict__ Tg, const uint64_t* __restrict__ Tu, const int* __restrict__ items,
         const int* __restrict__ counts, const int* __restrict__ members, const half* __restrict__ svh_g,
         const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd, int K, int N,
-        float limit, int act_mode, int skip) {
+        float limit, int act_mode, int skip, const int* __restrict__ k2 = nullptr) {
     (void)act_mode;
     qmm_frag::grid_wait();
     qmm_frag::grid_launch();
@@ -1657,6 +1648,9 @@ __device__ __forceinline__ void prompt_gu_w128_rot(const __nv_bfloat16* __restri
     if (item >= counts[0]) return;
     const int e = items[3 * item];
     if (e == skip) return;
+    if constexpr (CHECK_K2) {
+        if (k2[e] != K2) return;
+    }
     const int first = items[3 * item + 1], cnt = items[3 * item + 2];
     extern __shared__ __align__(16) unsigned char smem_raw[];
     __shared__ int rows_sh[TPM128];
